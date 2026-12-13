@@ -1,8 +1,9 @@
 // input.js — keyboard and mouse handling for Lantern Rift Maze.
 //
 // Keyboard: arrows/WASD move (held keys keep walking, the most recent press
-// wins), H spends a lantern echo, R restarts the level, M mutes, Enter
-// confirms (start / next level).
+// wins), H spends a lantern echo, P/Esc pauses, R restarts the level, M
+// mutes, Enter confirms (start / next level). Losing window focus pauses
+// the game so a run is never lost to an alt-tab.
 // Mouse: clicking an explored, reachable cell auto-walks there along a BFS
 // path; buttons on the title/clear screens are hit-tested by the renderer
 // layout. Input only reports intent — main.js owns the game state.
@@ -20,6 +21,8 @@ const KEY_TO_DIR = {
  * Wire DOM events to callbacks:
  *   onDirection(dirIndex)  a movement key was pressed
  *   onEcho()               H (spend a lantern echo)
+ *   onPause()              P / Esc (toggle pause)
+ *   onBlur()               window lost focus (auto-pause)
  *   onRestart()            R
  *   onMute()               M
  *   onConfirm()            Enter
@@ -48,6 +51,7 @@ export function createInput(canvas, callbacks) {
       return;
     }
     if (ev.code === 'KeyH') callbacks.onEcho();
+    else if (ev.code === 'KeyP' || ev.code === 'Escape') callbacks.onPause();
     else if (ev.code === 'KeyR') callbacks.onRestart();
     else if (ev.code === 'KeyM') callbacks.onMute();
     else if (ev.code === 'Enter' || ev.code === 'Space') {
@@ -60,7 +64,10 @@ export function createInput(canvas, callbacks) {
     if (ev.code in KEY_TO_DIR) held.delete(KEY_TO_DIR[ev.code]);
   });
 
-  window.addEventListener('blur', () => held.clear());
+  window.addEventListener('blur', () => {
+    held.clear();
+    callbacks.onBlur();
+  });
 
   canvas.addEventListener('pointerdown', (ev) => {
     callbacks.onAnyGesture();

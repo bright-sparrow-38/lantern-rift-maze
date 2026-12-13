@@ -1,10 +1,14 @@
 // main.js — game state machine and update loop for Lantern Rift Maze.
 //
-// States: title -> playing -> clear -> (next level | allclear). The player
-// walks cell to cell with smooth pixel interpolation; arrival at a cell
-// center is what triggers pickups, doors and the exit. Clicking a mapped
-// cell auto-walks a BFS path. Shadow patrols follow BFS routes back and
-// forth; touching one costs +5s and a one-cell knockback, never death.
+// States: title -> playing -> clear -> (next level | allclear), with a
+// paused flag that freezes the clock and every actor (P/Esc, window blur,
+// or the resume button). The player walks cell to cell with smooth pixel
+// interpolation; arrival at a cell center is what triggers pickups, doors
+// and the exit. Clicking a mapped cell auto-walks a BFS path. Shadow
+// patrols follow BFS routes back and forth; touching one costs +5s and a
+// one-cell knockback, never death. Lantern echoes (H) spend one of three
+// charges to pulse the nearest hidden shard on the minimap, and Today's
+// Rift mode chains the three levels from the date seed YYYYMMDD.
 //
 // Screenshot mode (?shot=title|play|door|clear&seed=N&level=L) boots the
 // real game and drives it with the same movement code: a planner repeatedly
@@ -49,6 +53,8 @@ const game = {
   echoesLeft: 3,
   echoPulse: null,
   intro: null,
+  paused: false,
+  daily: null, // { seed, label } in Today's Rift mode
 };
 
 let autoPath = null; // remaining cells for click-to-walk
@@ -91,7 +97,7 @@ function startLevel(levelIndex, seed) {
   };
   game.patrols = game.level.patrolRoutes.map((route, i) => {
     const c = cellCenterPx(route[0].x, route[0].y);
-    return { route, seg: 0, dirSign: 1, px: c.x, py: c.y, phase: i * 1.7, speed: 1.9 + levelIndex * 0.25 + i * 0.12 };
+    return { route, seg: 0, dirSign: 1, px: c.x, py: c.y, phase: i * 1.7, speed: 1.9 + levelIndex * 0.25 + i * 0.12, trail: [] };
   });
   game.explored = new Set();
   game.keysHeld = new Set();
@@ -104,6 +110,7 @@ function startLevel(levelIndex, seed) {
   game.echoesLeft = 3;
   game.echoPulse = null;
   game.intro = { age: 0 };
+  game.paused = false;
   autoPath = null;
   updateExplored();
   setStatus(`Level ${levelIndex + 1}: ${game.level.spec.name}. Find the key, open the door, reach the portal.`);
@@ -142,6 +149,9 @@ function spawnParticles(x, y, colors, count, speed = 90, life = 0.7, size = 4, g
       color: colors[i % colors.length],
       size: size * (0.6 + Math.random() * 0.8),
       gravity,
+      // gold motes sometimes sparkle as four-point stars (confetti)
+      star: colors[i % colors.length] === '#ffd166' && Math.random() < 0.55,
+      spin: Math.random() * Math.PI,
     });
   }
 }
@@ -370,6 +380,12 @@ function updatePatrols(dt) {
       patrol.px += (dx / dist) * travel;
       patrol.py += (dy / dist) * travel;
     }
+    // ember trail: remember recent positions for the renderer
+    const lastTrail = patrol.trail[patrol.trail.length - 1];
+    if (!lastTrail || Math.hypot(patrol.px - lastTrail.x, patrol.py - lastTrail.y) > 7) {
+      patrol.trail.push({ x: patrol.px, y: patrol.py });
+      if (patrol.trail.length > 9) patrol.trail.shift();
+    }
     // collision with the player
     const p = game.player;
     if (game.state === 'playing' && p.invuln <= 0) {
@@ -454,7 +470,13 @@ function stagePatrolForShot() {
   patrol.py = c.y;
   patrol.seg = i;
   patrol.dirSign = i >= patrol.route.length - 1 ? -1 : 1;
-  patrol.speed = 0;
+  patrol.speed = 1.0; // keeps drifting so its ember trail shows in the shot
+  // pre-fill the trail from the route behind it, as if it just walked here
+  patrol.trail = [];
+  for (let k = Math.max(0, i - 5); k < i; k++) {
+    const tc = cellCenterPx(patrol.route[k].x, patrol.route[k].y);
+    patrol.trail.push({ x: tc.x, y: tc.y });
+  }
   return patrol;
 }
 
@@ -569,8 +591,8 @@ function shotDrive() {
       walkToward(obj.x, obj.y);
       return;
     }
-    if (game.shardsGot < 3) {
-      // detour to the nearest remaining shard
+    if (game.shardsGot < 4) {
+      // detour to the nearest remaining shard (4 of 5 = the S-grade share)
       let bestShard = null;
       let bestLen = Infinity;
       for (const shard of game.level.shards) {
@@ -593,15 +615,34 @@ function shotDrive() {
 // ------------------------------------------------------------------- input
 
 function beginExpedition() {
+  game.daily = null;
   resetTotals();
   startLevel(0, shotMode ? shotSeed : freshSeed());
   game.state = 'playing';
   sfx.start();
 }
 
+/** Today's Rift: the seed is the local date (YYYYMMDD), chained +1 per level. */
+function dailySeedFor(date) {
+  return date.getFullYear() * 10000 + (date.getMonth() + 1) * 100 + date.getDate();
+}
+
+function beginDaily() {
+  const now = new Date();
+  const seed = dailySeedFor(now);
+  const label = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  game.daily = { seed, label };
+  resetTotals();
+  startLevel(0, seed);
+  game.state = 'playing';
+  sfx.start();
+  setStatus(`Today's Rift ${label}: three mazes from today's seed.`);
+}
+
 function nextAfterClear() {
   if (game.state === 'allclear') {
-    beginExpedition();
+    if (game.daily) beginDaily();
+    else beginExpedition();
     return;
   }
   if (game.state === 'clear') {
@@ -611,13 +652,27 @@ function nextAfterClear() {
   }
 }
 
+/** Pause freezes the clock, the keeper and the shadows; P/Esc resumes. */
+function setPaused(value) {
+  if (game.state !== 'playing') return;
+  if (game.paused === value) return;
+  game.paused = value;
+  setStatus(value ? 'Paused. Press P or Esc to resume.' : 'Resumed.');
+}
+
 const input = createInput(canvas, {
   onAnyGesture: () => unlockAudio(),
   onDirection: () => {
     autoPath = null;
   },
   onEcho: () => {
-    useEcho();
+    if (!game.paused) useEcho();
+  },
+  onPause: () => {
+    setPaused(!game.paused);
+  },
+  onBlur: () => {
+    if (!shotPlan) setPaused(true);
   },
   onRestart: () => {
     if (game.state === 'playing' || game.state === 'clear') {
@@ -630,13 +685,22 @@ const input = createInput(canvas, {
     game.muted = isMuted();
   },
   onConfirm: () => {
+    if (game.paused) return;
     if (game.state === 'title') beginExpedition();
     else if (game.state === 'clear' || game.state === 'allclear') nextAfterClear();
   },
   onClick: (x, y) => {
     const inRect = (r) => x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+    if (game.paused && inRect(BUTTONS.resume)) {
+      setPaused(false);
+      return;
+    }
     if (game.state === 'title' && inRect(BUTTONS.start)) {
       beginExpedition();
+      return;
+    }
+    if (game.state === 'title' && inRect(BUTTONS.daily)) {
+      beginDaily();
       return;
     }
     if ((game.state === 'clear' || game.state === 'allclear') && inRect(BUTTONS.next)) {
@@ -681,7 +745,7 @@ let lastNow = performance.now();
 function frame(now) {
   const dt = Math.min(0.05, (now - lastNow) / 1000);
   lastNow = now;
-  if (game.state === 'playing') {
+  if (game.state === 'playing' && !game.paused) {
     if (game.timerStarted) game.time += dt;
     if (game.intro) {
       game.intro.age += dt;
@@ -705,7 +769,7 @@ function frame(now) {
       );
     }
   }
-  updateParticles(dt);
+  if (!game.paused) updateParticles(dt);
   drawGame(ctx, game, now);
   requestAnimationFrame(frame);
 }

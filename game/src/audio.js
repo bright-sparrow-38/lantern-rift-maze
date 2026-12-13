@@ -3,7 +3,9 @@
 // No audio files: every effect is a short WebAudio oscillator/noise gesture.
 // The context is created lazily on the first user gesture and every call is
 // guarded, so headless screenshot runs and browsers without audio stay silent
-// instead of erroring. M toggles mute.
+// instead of erroring. M toggles mute. Key technique: each tone is one
+// oscillator through a gain envelope with exponential attack/decay ramps;
+// footsteps and door scrapes are filtered noise bursts instead.
 
 let ctx = null;
 let muted = false;

@@ -7,6 +7,13 @@
 // and clear screens are panels over the dimmed maze. Everything is drawn
 // with code — pixel-style sprites, neon wall lines, a pulsing rift portal —
 // so the game needs zero image assets.
+//
+// Fog is composited in three passes inside the maze view: (1) unexplored
+// cells are painted as near-black fog with faint dust, (2) explored cells
+// draw their floors and neon walls, then cells outside the lantern radius
+// get a translucent dark veil so memory reads dimmer than sight, and
+// (3) entities, particles and the keeper draw on top, finished with a warm
+// radial lantern gradient. The minimap mirrors the same three states.
 
 import { cellHash } from './random.js';
 import { hasWall, keyOf } from './maze.js';
@@ -21,8 +28,10 @@ export const VIEW = { x: 14, y: 66, w: 900, h: 720 };
 const SIDE = { x: 928, y: 66, w: 338 };
 
 export const BUTTONS = {
-  start: { x: 490, y: 612, w: 300, h: 58 },
+  start: { x: 490, y: 600, w: 300, h: 54 },
+  daily: { x: 490, y: 664, w: 300, h: 44 },
   next: { x: 490, y: 560, w: 300, h: 56 },
+  resume: { x: 490, y: 452, w: 300, h: 54 },
 };
 
 const GRADE_COLORS = { S: '#ffd166', A: '#4de8ff', B: '#7dff9a', C: '#9aa7c7' };
@@ -234,10 +243,17 @@ function drawKey(ctx, key, px, py, now) {
 function drawShard(ctx, shard, px, py, now) {
   const cx = px + TILE / 2;
   const cy = py + TILE / 2 + Math.sin(now / 240 + shard.x * 2 + shard.y) * 2;
+  // breathing halo: the shard swells and settles like a tiny lantern heart
+  const breath = 1 + Math.sin(now / 420 + shard.x + shard.y * 1.3) * 0.28;
   ctx.fillStyle = 'rgba(255,220,140,0.20)';
   ctx.beginPath();
-  ctx.arc(cx, cy, 10, 0, Math.PI * 2);
+  ctx.arc(cx, cy, 10 * breath, 0, Math.PI * 2);
   ctx.fill();
+  ctx.strokeStyle = `rgba(255,233,168,${0.35 * breath})`;
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.arc(cx, cy, 13 * breath, 0, Math.PI * 2);
+  ctx.stroke();
   ctx.fillStyle = '#ffe9a8';
   ctx.beginPath();
   ctx.moveTo(cx, cy - 8);
@@ -363,8 +379,19 @@ function drawPlayer(ctx, game, sx, sy, now) {
   ctx.restore();
 }
 
-function drawPatrol(ctx, patrol, sx, sy, now) {
+function drawPatrol(ctx, patrol, sx, sy, now, toScreen) {
   const wob = Math.sin(now / 180 + patrol.phase) * 1.6;
+  // ember trail fading behind the direction of travel
+  if (patrol.trail) {
+    patrol.trail.forEach((tp, i) => {
+      const a = (i + 1) / patrol.trail.length;
+      const s = toScreen(tp.x, tp.y);
+      ctx.fillStyle = `rgba(255,90,80,${0.20 * a})`;
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, 3 + a * 4, 0, Math.PI * 2);
+      ctx.fill();
+    });
+  }
   ctx.fillStyle = 'rgba(0,0,0,0.45)';
   ctx.beginPath();
   ctx.ellipse(sx, sy + 13, 11, 4, 0, 0, Math.PI * 2);
@@ -376,12 +403,17 @@ function drawPatrol(ctx, patrol, sx, sy, now) {
   ctx.strokeStyle = 'rgba(150,90,255,0.65)';
   ctx.lineWidth = 1.8;
   ctx.stroke();
-  ctx.fillStyle = '#e9dcff';
+  // ember-red eyes with a soft glow
+  ctx.save();
+  ctx.shadowColor = 'rgba(255,70,60,0.9)';
+  ctx.shadowBlur = 7;
+  ctx.fillStyle = '#ff6a5e';
   ctx.fillRect(sx - 5, sy - 4 + wob * 0.3, 3, 4);
   ctx.fillRect(sx + 2.5, sy - 4 + wob * 0.3, 3, 4);
-  ctx.fillStyle = '#170d2e';
-  ctx.fillRect(sx - 4, sy - 2.5 + wob * 0.3, 1.6, 2);
-  ctx.fillRect(sx + 3.5, sy - 2.5 + wob * 0.3, 1.6, 2);
+  ctx.restore();
+  ctx.fillStyle = '#ffd9d4';
+  ctx.fillRect(sx - 4.2, sy - 3.4 + wob * 0.3, 1.4, 1.8);
+  ctx.fillRect(sx + 3.3, sy - 3.4 + wob * 0.3, 1.4, 1.8);
 }
 
 function drawMazeView(ctx, game, now) {
@@ -425,13 +457,34 @@ function drawMazeView(ctx, game, now) {
     const pcx = Math.floor(patrol.px / TILE);
     const pcy = Math.floor(patrol.py / TILE);
     if (!isVisible(game, pcx, pcy)) continue;
-    drawPatrol(ctx, patrol, sx(patrol.px), sy(patrol.py), now);
+    drawPatrol(ctx, patrol, sx(patrol.px), sy(patrol.py), now, (wx, wy) => ({ x: sx(wx), y: sy(wy) }));
   }
-  // particles under the player glow
+  // particles under the player glow (gold ones sparkle as stars)
   for (const pt of game.particles) {
     ctx.globalAlpha = Math.max(0, Math.min(1, pt.life / pt.maxLife));
     ctx.fillStyle = pt.color;
-    ctx.fillRect(sx(pt.x) - pt.size / 2, sy(pt.y) - pt.size / 2, pt.size, pt.size);
+    const px = sx(pt.x);
+    const py = sy(pt.y);
+    if (pt.star) {
+      const r = pt.size * 1.5;
+      ctx.save();
+      ctx.translate(px, py);
+      ctx.rotate(pt.spin + pt.life * 3);
+      ctx.beginPath();
+      ctx.moveTo(0, -r);
+      ctx.lineTo(r * 0.28, -r * 0.28);
+      ctx.lineTo(r, 0);
+      ctx.lineTo(r * 0.28, r * 0.28);
+      ctx.lineTo(0, r);
+      ctx.lineTo(-r * 0.28, r * 0.28);
+      ctx.lineTo(-r, 0);
+      ctx.lineTo(-r * 0.28, -r * 0.28);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    } else {
+      ctx.fillRect(px - pt.size / 2, py - pt.size / 2, pt.size, pt.size);
+    }
   }
   ctx.globalAlpha = 1;
 
@@ -487,8 +540,8 @@ function drawHud(ctx, game) {
     ctx.stroke();
   }
   text(ctx, `ECHO ×${game.echoesLeft} (H)`, 1052, 33, { font: 'bold 13px ui-monospace, monospace', color: echoColor });
-  text(ctx, `SEED ${game.seed}`, 1152, 33, { font: '12px ui-monospace, monospace', color: '#8fa5cf' });
-  text(ctx, game.muted ? 'MUTE' : 'SOUND', 1224, 33, { font: '11px ui-monospace, monospace', color: '#8fa5cf' });
+  text(ctx, `SEED ${game.seed}`, 1138, 33, { font: '11.5px ui-monospace, monospace', color: '#8fa5cf' });
+  text(ctx, game.muted ? 'MUTE' : 'SOUND', 1234, 33, { font: '10.5px ui-monospace, monospace', color: '#8fa5cf' });
 }
 
 function drawMinimap(ctx, game) {
@@ -611,7 +664,7 @@ function drawSidebar(ctx, game) {
     text(ctx, label, x + 38, 644 + i * 20, { font: '13px ui-monospace, monospace', color: '#c9d8f5' });
   });
   text(ctx, 'Arrows/WASD move · Click auto-walk · H echo', x + 16, 752, { font: '11.5px ui-monospace, monospace', color: '#8fa5cf' });
-  text(ctx, 'R restart · M mute · Enter confirm', x + 16, 770, { font: '11.5px ui-monospace, monospace', color: '#8fa5cf' });
+  text(ctx, 'P pause · R restart · M mute · Enter confirm', x + 16, 770, { font: '11.5px ui-monospace, monospace', color: '#8fa5cf' });
 }
 
 function drawLanternIcon(ctx, cx, cy, scale, now) {
@@ -670,7 +723,7 @@ function drawTitle(ctx, game, now) {
     const s = cellHash(i, 7, 903) > 0.85 ? 2.4 : 1.4;
     ctx.fillRect(sx, sy, s, s);
   }
-  panel(ctx, 290, 96, 700, 600, 'rgba(8,13,32,0.94)');
+  panel(ctx, 290, 88, 700, 640, 'rgba(8,13,32,0.94)');
   drawLanternIcon(ctx, 640, 186, 1.5, now);
   // gilded title: dark outline, gold gradient face, soft outer glow
   ctx.save();
@@ -711,9 +764,21 @@ function drawTitle(ctx, game, now) {
   if (total) {
     text(ctx, `Full expedition best: ${formatTime(total.time)} · grade ${total.grade}`, 640, 516, { font: '14px ui-monospace, monospace', color: '#ffd166', align: 'center' });
   }
-  text(ctx, 'Move: Arrows / WASD or click a mapped cell to auto-walk', 640, 546, { font: '13.5px ui-monospace, monospace', color: '#c9d8f5', align: 'center' });
-  text(ctx, 'H echo pings a hidden shard · R restart · M mute · Shadows cost +5s', 640, 570, { font: '13.5px ui-monospace, monospace', color: '#c9d8f5', align: 'center' });
+  text(ctx, 'Move: Arrows / WASD or click a mapped cell to auto-walk', 640, 540, { font: '13.5px ui-monospace, monospace', color: '#c9d8f5', align: 'center' });
+  text(ctx, 'H echo pings a hidden shard · P pause · R restart · M mute', 640, 564, { font: '13.5px ui-monospace, monospace', color: '#c9d8f5', align: 'center' });
   drawButton(ctx, BUTTONS.start, 'Begin Expedition  (Enter)', now);
+  const today = new Date();
+  const dailyLabel = `Today's Rift · ${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+  ctx.save();
+  ctx.fillStyle = 'rgba(77,232,255,0.10)';
+  ctx.strokeStyle = '#4de8ff';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.roundRect(BUTTONS.daily.x, BUTTONS.daily.y, BUTTONS.daily.w, BUTTONS.daily.h, 10);
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+  text(ctx, dailyLabel, 640, BUTTONS.daily.y + BUTTONS.daily.h / 2 + 1, { font: 'bold 16px Georgia, serif', color: '#aef4ff', align: 'center' });
 }
 
 /** Level intro card: name + first objective, fades out in ~1.2s. */
@@ -730,7 +795,10 @@ function drawIntro(ctx, game) {
   panel(ctx, x, y, w, h, 'rgba(8,13,32,0.92)');
   text(ctx, `LEVEL ${game.levelIndex + 1} · ${game.level.spec.name.toUpperCase()}`, x + w / 2, y + 34, { font: 'bold 23px Georgia, serif', color: '#ffd166', align: 'center' });
   text(ctx, objectiveFor(game), x + w / 2, y + 66, { font: 'bold 16px ui-monospace, monospace', color: '#aef4ff', align: 'center' });
-  text(ctx, `Seed ${game.seed} · Par ${formatTime(game.level.parSeconds)} · Echoes ×3 (H)`, x + w / 2, y + 92, { font: '12.5px ui-monospace, monospace', color: '#8fa5cf', align: 'center' });
+  const seedLine = game.daily
+    ? `Today's Rift ${game.daily.label} · Par ${formatTime(game.level.parSeconds)} · Echoes ×3 (H)`
+    : `Seed ${game.seed} · Par ${formatTime(game.level.parSeconds)} · Echoes ×3 (H)`;
+  text(ctx, seedLine, x + w / 2, y + 92, { font: '12.5px ui-monospace, monospace', color: '#8fa5cf', align: 'center' });
   ctx.restore();
 }
 
@@ -741,6 +809,9 @@ function drawClear(ctx, game, now) {
   panel(ctx, 340, 150, 600, 470, 'rgba(8,13,32,0.96)');
   const allDone = game.state === 'allclear';
   text(ctx, allDone ? 'EXPEDITION COMPLETE!' : `LEVEL ${game.levelIndex + 1} CLEAR!`, 640, 208, { font: 'bold 34px Georgia, serif', color: '#ffd166', align: 'center' });
+  if (game.daily) {
+    text(ctx, `DAILY RIFT · ${game.daily.label}`, 640, 240, { font: 'bold 14px ui-monospace, monospace', color: '#aef4ff', align: 'center' });
+  }
   text(ctx, info.grade, 640, 292, { font: 'bold 92px Georgia, serif', color: GRADE_COLORS[info.grade], align: 'center' });
   text(ctx, 'GRADE', 640, 348, { font: 'bold 13px ui-monospace, monospace', color: '#8fa5cf', align: 'center' });
   const rows = allDone
@@ -763,6 +834,17 @@ function drawClear(ctx, game, now) {
   drawButton(ctx, BUTTONS.next, allDone ? 'Play Again  (Enter)' : 'Next Level  (Enter)', now);
 }
 
+/** Pause overlay: the maze holds its breath behind a dim veil. */
+function drawPause(ctx, game, now) {
+  ctx.fillStyle = 'rgba(3,5,14,0.62)';
+  ctx.fillRect(0, 0, SCREEN_W, SCREEN_H);
+  panel(ctx, 390, 290, 500, 240, 'rgba(8,13,32,0.96)');
+  drawLanternIcon(ctx, 640, 352, 0.8, now);
+  text(ctx, 'PAUSED', 640, 404, { font: 'bold 32px Georgia, serif', color: '#ffd166', align: 'center' });
+  text(ctx, `Level ${game.levelIndex + 1} · ${formatTime(game.time)} · ${game.steps} steps · shards ${game.shardsGot}/${game.level.shards.length}`, 640, 432, { font: '13.5px ui-monospace, monospace', color: '#8fa5cf', align: 'center' });
+  drawButton(ctx, BUTTONS.resume, 'Resume  (P)', now);
+}
+
 /** Draw the whole screen for the current game state. */
 export function drawGame(ctx, game, now) {
   const grad = ctx.createLinearGradient(0, 0, 0, SCREEN_H);
@@ -774,6 +856,7 @@ export function drawGame(ctx, game, now) {
   drawHud(ctx, game);
   drawSidebar(ctx, game);
   if (game.state === 'playing' && game.intro) drawIntro(ctx, game);
+  if (game.state === 'playing' && game.paused) drawPause(ctx, game, now);
   if (game.state === 'title') drawTitle(ctx, game, now);
   else if (game.state === 'clear' || game.state === 'allclear') drawClear(ctx, game, now);
 }

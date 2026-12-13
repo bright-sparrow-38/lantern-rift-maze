@@ -21,7 +21,11 @@ shadow patrols, and reach the rift portal before the clock embarrasses you.
 - **H** spend a **lantern echo** (3 per level): the nearest still-hidden
   shard pulses on your expedition map for 1.5 seconds, with a bearing line
   from your position — a lifeline when the last shard is hiding in the fog.
+- **P / Esc** pause (the clock freezes; losing window focus pauses too).
 - **R** restart the level · **M** mute · **Enter** start / next level.
+- **Today's Rift** (title screen): a daily expedition seeded by the date
+  (`YYYYMMDD`, chained +1 per level) — the same three mazes for everyone,
+  all day; clear screens carry a Daily marker with the date.
 - Each level opens with a brief intro card naming the maze and your first
   objective; it fades as soon as you move.
 - Your run is timed from your first step and every step is counted.
@@ -56,6 +60,51 @@ Par time is the true solution route (start → keys → doors → portal) walked
 - **C** — you made it out, eventually
 
 Best times per level and for the full expedition are kept in `localStorage`.
+
+## Design notes
+
+```
+                 ┌──────────────────────────────────────────────┐
+                 │  main.js — state machine, movement, patrols, │
+                 │  echoes, pause, daily mode, screenshot driver│
+                 └──┬────────┬────────┬────────┬────────┬───────┘
+                    │        │        │        │        │
+              ┌─────▼───┐ ┌──▼────┐ ┌─▼─────┐ ┌▼──────┐ ┌▼────────┐
+              │ maze.js │ │render │ │ input │ │ audio │ │ storage │
+              │ gen+BFS │ │canvas │ │keys+  │ │WebAudio│ │local-   │
+              │ grading │ │+fog   │ │mouse  │ │synth  │ │Storage  │
+              └────┬────┘ └───────┘ └───────┘ └───────┘ └─────────┘
+                   │
+              ┌────▼─────┐
+              │random.js │  Mulberry32 seeded RNG + stable cell hash
+              └──────────┘
+```
+
+Three decisions carry the game:
+
+1. **Key/door solvability by construction.** Doors sit in order on the
+   start→exit solution path. Key *i* is placed only in the region reachable
+   when doors before *i* are open and door *i* is still shut (one BFS per
+   key). By induction the player can always reach the next key, so no
+   generated maze can soft-lock — and the measured solution route
+   (start → key → door → … → exit) doubles as the par for grading.
+2. **Three-state fog.** Every cell is *unseen* (painted as dark fog),
+   *remembered* (drawn, then veiled dark), or *lit* (inside the 4.2-cell
+   lantern radius, full colour under a warm gradient). The minimap mirrors
+   the same states and only reveals markers (portal, keys, shards) once
+   their cell has actually been lit — the map is a record of where your
+   light has been, not a cheat sheet.
+3. **Echoes measure corridors, not straight lines.** A lantern echo picks
+   the hidden shard with the smallest BFS distance through the maze's
+   corridors, so the pulse always points at the shard you can actually
+   walk to soonest, never one behind three walls. The 1.5-second pulse
+   shows position plus a bearing line, then the fog takes it back.
+
+Grading, per level: `par = solutionSteps / 4.2` seconds. **S** needs
+time ≤ 1.55·par, shards ≥ 80% and steps ≤ 2.2·solutionSteps; **A** needs
+time ≤ 2.2·par and shards ≥ 50%; **B** needs time ≤ 3.2·par; anything
+else that escapes is a **C**. The expedition grade applies the same
+formula to the summed pars, steps and shard share.
 
 ## Run it
 

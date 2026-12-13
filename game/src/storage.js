@@ -3,7 +3,8 @@
 // Records live in localStorage: one best per level (fastest clear, with its
 // steps/shards/grade) and one best full-expedition total. Every access is
 // guarded so private-mode or file:// quirks degrade to "no records" instead
-// of breaking play.
+// of breaking play. Replacement rule: a record wins when it is faster, or
+// equally fast with a strictly better grade.
 
 import { GRADE_RANK } from './maze.js';
 

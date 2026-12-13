@@ -5,6 +5,16 @@
 // recursive backtracker, knocks out a few extra walls to make loops, then
 // places the exit, key/door pairs, lantern shards and shadow patrol routes
 // with breadth-first searches so every level is guaranteed solvable.
+//
+// Solvability argument for keys and doors: doors are placed in order along
+// the unique start-to-exit solution path. Key i is chosen from the region a
+// BFS reaches from the start when doors before i are treated as open and
+// doors i..end as shut — by construction that region is exactly where a
+// player who has opened the earlier doors can walk, so key i is always
+// reachable before door i, and door i then opens the way to key i+1.
+// Induction over the door order gives a full solution; buildLevel also
+// measures that solution (start -> key -> door -> ... -> exit) to derive
+// the par time used for grading.
 
 import { makeRng, randInt, pick, shuffle } from './random.js';
 

@@ -3,7 +3,9 @@
 // Everything random in the game flows through a seeded generator so a run can
 // be reproduced from the seed number shown in the HUD. The cell hash gives
 // stable per-cell decoration (brick ticks, moss, floor speckle) that does not
-// flicker between frames.
+// flicker between frames. Key algorithm: Mulberry32 — a 32-bit state advanced
+// by a fixed odd increment and scrambled with multiply-xorshift rounds, fast
+// and good enough for level generation.
 
 /** Mulberry32: a tiny, fast seeded PRNG returning floats in [0, 1). */
 export function makeRng(seed) {
