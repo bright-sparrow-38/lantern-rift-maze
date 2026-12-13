@@ -1,602 +1,662 @@
-// main.js — game state, loop and screens for Lantern Rift Maze.
+// main.js — game state machine and update loop for Lantern Rift Maze.
 //
-// Screens: title -> playing -> clear (per level) -> final totals.
-// The player moves cell to cell with smooth pixel interpolation; steps are
-// counted on arrival, the timer runs from the first step, and a shadow
-// patroller's touch adds 5 seconds and knocks the watchman back a cell.
-// Fog is recomputed every frame from the lantern radius; everything the
-// lantern has touched stays on the minimap.
+// States: title -> playing -> clear -> (next level | allclear). The player
+// walks cell to cell with smooth pixel interpolation; arrival at a cell
+// center is what triggers pickups, doors and the exit. Clicking a mapped
+// cell auto-walks a BFS path. Shadow patrols follow BFS routes back and
+// forth; touching one costs +5s and a one-cell knockback, never death.
 //
-// Screenshot hooks: ?shot=title|play|door|clear&seed=N&level=L boots the
-// game into a deterministic state reached by playing the game's own
-// movement code (auto-walk along real routes), so screenshots are honest
-// renders. Without parameters the game boots to the title screen.
+// Screenshot mode (?shot=title|play|door|clear&seed=N&level=L) boots the
+// real game and drives it with the same movement code: a planner repeatedly
+// picks the next objective (key, then its door, then shards/exit) and walks
+// the BFS route, waiting for true arrival at each cell. When the target
+// scene is reached it sets window.__shotReady for the screenshot script.
 
-import { generateLevel, passable, bfsPath, rate, KEY_HEX, LEVELS } from './maze.js';
-import { Renderer, TILE } from './render.js';
-import { Input } from './input.js';
-import { SoundBank } from './audio.js';
-import { bestForLevel, bestTotal, recordLevel, recordTotal, formatTime } from './storage.js';
+import { buildLevel, bfs, pathTo, findPath, hasWall, keyOf, gradeFor, totalGrade, LEVELS } from './maze.js';
+import { drawGame, screenToCell, cellCenterPx, BUTTONS, TILE, VIEW_RADIUS } from './render.js';
+import { createInput } from './input.js';
+import { sfx, unlockAudio, setMuted, isMuted } from './audio.js';
+import { recordLevel, recordTotal } from './storage.js';
+import { freshSeed } from './random.js';
 
-const $ = (id) => document.getElementById(id);
-const canvas = $('game');
-const minimap = $('minimap');
+const PLAYER_SPEED = 5.4; // cells per second
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
 
-// Match the backing store to the displayed size so pixels stay crisp.
-function sizeCanvas() {
-  const stage = $('stage');
-  canvas.width = Math.max(640, Math.floor(stage.clientWidth));
-  canvas.height = Math.max(420, Math.floor(stage.clientHeight));
-}
-sizeCanvas();
+const params = new URLSearchParams(window.location.search);
+const shotMode = params.get('shot');
+const shotSeed = Number(params.get('seed')) || 555;
+const shotLevel = Math.max(0, Math.min(2, Number(params.get('level')) || 0));
 
-const renderer = new Renderer(canvas, minimap);
-const sound = new SoundBank();
-const params = new URLSearchParams(location.search);
-
-const VISION = 4.2; // lantern radius in cells
-const SPEED = 5.4; // player cells per second
-
-const state = {
-  screen: 'title',
-  runSeed: 1,
+const game = {
+  state: 'title',
   levelIndex: 0,
   level: null,
-  player: { x: 1, y: 1, px: 0, py: 0, faceX: 1, moving: false },
-  prevCell: { x: 1, y: 1 },
-  explored: null,
-  visible: null,
-  exitSeen: false,
-  seenThings: new Set(),
-  heldKeys: new Set(),
-  shardsGot: 0,
-  steps: 0,
+  seed: freshSeed(),
+  player: null,
+  patrols: [],
+  explored: new Set(),
+  keysHeld: new Set(),
   time: 0,
-  started: false,
-  invuln: 0,
-  patrollers: [],
-  pathQueue: [],
-  vision: VISION,
-  totals: { seconds: 0, steps: 0, shards: 0, shardTotal: 0, parSeconds: 0, solutionSteps: 0 },
-  final: false,
-  toastAt: 0,
-  bumpAt: 0,
+  steps: 0,
+  shardsGot: 0,
+  timerStarted: false,
+  particles: [],
+  clearInfo: null,
+  muted: false,
+  totals: null,
 };
 
-function cellCenter(x, y) {
-  return { px: x * TILE + TILE / 2, py: y * TILE + TILE / 2 };
+let autoPath = null; // remaining cells for click-to-walk
+let shotPlan = null; // { kind, phase, shardsTarget, done }
+let confettiTimer = 0;
+
+function resetTotals() {
+  game.totals = { time: 0, steps: 0, shards: 0, shardsTotal: 0, parSum: 0, solutionSum: 0 };
 }
 
-function toast(text) {
-  const el = $('toast');
-  el.textContent = text;
-  el.classList.add('show');
-  state.toastAt = performance.now();
-  setTimeout(() => el.classList.remove('show'), 2400);
+function doorAt(x, y) {
+  return game.level.doors.find((d) => d.x === x && d.y === y);
 }
 
-function refreshVisibility() {
-  const { level } = state;
-  const px = state.player.x;
-  const py = state.player.y;
-  const r2 = VISION * VISION;
-  const r = Math.ceil(VISION);
-  state.visible.fill(0);
-  for (let y = Math.max(0, py - r); y <= Math.min(level.rows - 1, py + r); y++) {
-    for (let x = Math.max(0, px - r); x <= Math.min(level.cols - 1, px + r); x++) {
-      const dx = x - px;
-      const dy = y - py;
-      if (dx * dx + dy * dy <= r2) {
-        const idx = y * level.cols + x;
-        state.visible[idx] = 1;
-        state.explored[idx] = 1;
+function passableForPlayer(x, y) {
+  const door = doorAt(x, y);
+  if (!door || door.open) return true;
+  return game.keysHeld.has(door.color.id);
+}
+
+function startLevel(levelIndex, seed) {
+  game.levelIndex = levelIndex;
+  game.seed = seed;
+  game.level = buildLevel(levelIndex, seed);
+  const startPx = cellCenterPx(game.level.start.x, game.level.start.y);
+  game.player = {
+    cx: game.level.start.x,
+    cy: game.level.start.y,
+    px: startPx.x,
+    py: startPx.y,
+    dir: 1,
+    moving: false,
+    tx: startPx.x,
+    ty: startPx.y,
+    tcx: game.level.start.x,
+    tcy: game.level.start.y,
+    walkPhase: 0,
+    invuln: 0,
+    forced: false,
+  };
+  game.patrols = game.level.patrolRoutes.map((route, i) => {
+    const c = cellCenterPx(route[0].x, route[0].y);
+    return { route, seg: 0, dirSign: 1, px: c.x, py: c.y, phase: i * 1.7, speed: 1.9 + levelIndex * 0.25 + i * 0.12 };
+  });
+  game.explored = new Set();
+  game.keysHeld = new Set();
+  game.time = 0;
+  game.steps = 0;
+  game.shardsGot = 0;
+  game.timerStarted = false;
+  game.particles = [];
+  game.clearInfo = null;
+  autoPath = null;
+  updateExplored();
+  setStatus(`Level ${levelIndex + 1}: ${game.level.spec.name}. Find the key, open the door, reach the portal.`);
+}
+
+function setStatus(msg) {
+  if (statusEl) statusEl.textContent = msg;
+}
+
+function updateExplored() {
+  const fx = game.player.px / TILE - 0.5;
+  const fy = game.player.py / TILE - 0.5;
+  const r = Math.ceil(VIEW_RADIUS) + 1;
+  const cx0 = Math.round(fx);
+  const cy0 = Math.round(fy);
+  for (let cy = cy0 - r; cy <= cy0 + r; cy++) {
+    for (let cx = cx0 - r; cx <= cx0 + r; cx++) {
+      if (cx < 0 || cy < 0 || cx >= game.level.w || cy >= game.level.h) continue;
+      const dx = cx - fx;
+      const dy = cy - fy;
+      if (dx * dx + dy * dy <= (VIEW_RADIUS + 0.45) * (VIEW_RADIUS + 0.45)) game.explored.add(keyOf(cx, cy));
+    }
+  }
+}
+
+function spawnParticles(x, y, colors, count, speed = 90, life = 0.7, size = 4, gravity = 160) {
+  for (let i = 0; i < count; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const v = speed * (0.35 + Math.random() * 0.85);
+    game.particles.push({
+      x, y,
+      vx: Math.cos(angle) * v,
+      vy: Math.sin(angle) * v - 40,
+      life: life * (0.6 + Math.random() * 0.7),
+      maxLife: life,
+      color: colors[i % colors.length],
+      size: size * (0.6 + Math.random() * 0.8),
+      gravity,
+    });
+  }
+}
+
+function updateParticles(dt) {
+  for (const pt of game.particles) {
+    pt.life -= dt;
+    pt.vy += pt.gravity * dt;
+    pt.x += pt.vx * dt;
+    pt.y += pt.vy * dt;
+  }
+  game.particles = game.particles.filter((pt) => pt.life > 0);
+}
+
+/** Begin walking into a neighbouring cell. Returns true when the step starts. */
+function tryStep(dx, dy, forced = false) {
+  const p = game.player;
+  if (p.moving) return false;
+  const d = dy === -1 ? 0 : dx === 1 ? 1 : dy === 1 ? 2 : 3;
+  p.dir = d;
+  const nx = p.cx + dx;
+  const ny = p.cy + dy;
+  if (nx < 0 || ny < 0 || nx >= game.level.w || ny >= game.level.h) return false;
+  if (hasWall(game.level, p.cx, p.cy, d)) {
+    if (!forced) sfx.bump();
+    return false;
+  }
+  const door = doorAt(nx, ny);
+  if (door && !door.open && !game.keysHeld.has(door.color.id)) {
+    if (!forced) sfx.bump();
+    return false;
+  }
+  const c = cellCenterPx(nx, ny);
+  p.moving = true;
+  p.forced = forced;
+  p.tx = c.x;
+  p.ty = c.y;
+  p.tcx = nx;
+  p.tcy = ny;
+  if (!game.timerStarted && !forced) game.timerStarted = true;
+  return true;
+}
+
+/** Step toward a specific neighbouring cell (used by path following). */
+function stepToward(cell) {
+  const p = game.player;
+  const dx = Math.sign(cell.x - p.cx);
+  const dy = Math.sign(cell.y - p.cy);
+  if (dx === 0 && dy === 0) return true;
+  if (Math.abs(cell.x - p.cx) + Math.abs(cell.y - p.cy) !== 1) return false;
+  return tryStep(dx, dy);
+}
+
+/** Arrival at a cell center: pickups, doors, exit all trigger here. */
+function onArrive() {
+  const p = game.player;
+  if (!p.forced) {
+    game.steps++;
+    sfx.step();
+  }
+  p.forced = false;
+  updateExplored();
+  const level = game.level;
+
+  for (const key of level.keys) {
+    if (!key.taken && key.x === p.cx && key.y === p.cy) {
+      key.taken = true;
+      game.keysHeld.add(key.color.id);
+      sfx.key();
+      spawnParticles(p.px, p.py, [key.color.main, '#fff3cf'], 14, 80, 0.6, 4);
+      setStatus(`Picked up the ${key.color.label} Key.`);
+    }
+  }
+  for (const shard of level.shards) {
+    if (!shard.taken && shard.x === p.cx && shard.y === p.cy) {
+      shard.taken = true;
+      game.shardsGot++;
+      sfx.shard();
+      spawnParticles(p.px, p.py, ['#ffe9a8', '#ffd166', '#fff7dd'], 12, 75, 0.55, 3.5);
+    }
+  }
+  const door = doorAt(p.cx, p.cy);
+  if (door && !door.open && game.keysHeld.has(door.color.id)) {
+    door.open = true;
+    game.keysHeld.delete(door.color.id);
+    sfx.door();
+    spawnParticles(p.px, p.py, [door.color.main, '#ffffff'], 20, 110, 0.8, 4.5);
+    setStatus(`The ${door.color.label} Door swings open.`);
+  }
+  if (p.cx === level.exit.x && p.cy === level.exit.y) finishLevel();
+}
+
+function finishLevel() {
+  const level = game.level;
+  const grade = gradeFor(level, game.time, game.steps, game.shardsGot);
+  const result = { time: game.time, steps: game.steps, shards: game.shardsGot, grade };
+  const { record, isNewBest } = recordLevel(game.levelIndex, result);
+  game.totals.time += game.time;
+  game.totals.steps += game.steps;
+  game.totals.shards += game.shardsGot;
+  game.totals.shardsTotal += level.shards.length;
+  game.totals.parSum += level.parSeconds;
+  game.totals.solutionSum += level.solutionSteps;
+  sfx.win();
+  spawnParticles(game.player.px, game.player.py, ['#ffd166', '#4de8ff', '#7dff9a', '#ff9ad5'], 42, 150, 1.1, 5);
+  confettiTimer = 1.6;
+  if (game.levelIndex === LEVELS.length - 1) {
+    const t = game.totals;
+    const ratio = t.shardsTotal === 0 ? 1 : t.shards / t.shardsTotal;
+    const tGrade = totalGrade(t.parSum, t.solutionSum, t.time, t.steps, ratio);
+    const totalResult = { time: t.time, steps: t.steps, shards: t.shards, grade: tGrade };
+    const totalRec = recordTotal(totalResult);
+    game.clearInfo = { ...totalResult, shardsTotal: t.shardsTotal, best: totalRec.record, isNewBest: totalRec.isNewBest };
+    game.state = 'allclear';
+    setStatus(`Expedition complete! Grade ${tGrade}.`);
+  } else {
+    game.clearInfo = { ...result, best: record, isNewBest };
+    game.state = 'clear';
+    setStatus(`Level clear! Grade ${grade}. Press Enter for the next level.`);
+  }
+  if (shotPlan && shotPlan.kind === 'clear') markShotReady();
+}
+
+function updatePlayer(dt) {
+  const p = game.player;
+  if (p.invuln > 0) p.invuln -= dt;
+  if (p.moving) {
+    const dx = p.tx - p.px;
+    const dy = p.ty - p.py;
+    const dist = Math.hypot(dx, dy);
+    const travel = PLAYER_SPEED * TILE * dt;
+    p.walkPhase += dt * 11;
+    if (travel >= dist) {
+      p.px = p.tx;
+      p.py = p.ty;
+      p.cx = p.tcx;
+      p.cy = p.tcy;
+      p.moving = false;
+      onArrive();
+    } else {
+      p.px += (dx / dist) * travel;
+      p.py += (dy / dist) * travel;
+      updateExplored();
+    }
+    return;
+  }
+  // idle: decide the next step
+  if (shotPlan && !shotPlan.done) {
+    shotDrive();
+    return;
+  }
+  if (autoPath && autoPath.length > 0) {
+    const next = autoPath[0];
+    if (next.x === p.cx && next.y === p.cy) {
+      autoPath.shift();
+      return;
+    }
+    if (stepToward(next)) {
+      autoPath.shift();
+    } else {
+      autoPath = null;
+    }
+    return;
+  }
+  const held = input.heldDirection();
+  if (held !== null) {
+    const d = input.dirs[held];
+    tryStep(d.dx, d.dy);
+  }
+}
+
+function updatePatrols(dt) {
+  for (const patrol of game.patrols) {
+    const route = patrol.route;
+    if (route.length < 2) continue;
+    const targetCell = route[patrol.seg + patrol.dirSign] || route[patrol.seg];
+    const c = cellCenterPx(targetCell.x, targetCell.y);
+    const dx = c.x - patrol.px;
+    const dy = c.y - patrol.py;
+    const dist = Math.hypot(dx, dy);
+    const travel = patrol.speed * TILE * dt;
+    if (travel >= dist) {
+      patrol.px = c.x;
+      patrol.py = c.y;
+      patrol.seg += patrol.dirSign;
+      if (patrol.seg >= route.length - 1) patrol.dirSign = -1;
+      if (patrol.seg <= 0) patrol.dirSign = 1;
+    } else {
+      patrol.px += (dx / dist) * travel;
+      patrol.py += (dy / dist) * travel;
+    }
+    // collision with the player
+    const p = game.player;
+    if (game.state === 'playing' && p.invuln <= 0) {
+      const pd = Math.hypot(p.px - patrol.px, p.py - patrol.py);
+      if (pd < TILE * 0.55) {
+        game.time += 5;
+        p.invuln = 1.2;
+        sfx.hit();
+        spawnParticles(p.px, p.py, ['#9660ff', '#e9dcff'], 16, 100, 0.6, 4);
+        setStatus('A shadow caught you: +5 seconds!');
+        // knockback one cell away from the shadow, if that cell is open
+        p.moving = false;
+        p.px = cellCenterPx(p.cx, p.cy).x;
+        p.py = cellCenterPx(p.cx, p.cy).y;
+        const kx = Math.abs(p.px - patrol.px) >= Math.abs(p.py - patrol.py) ? Math.sign(p.px - patrol.px) : 0;
+        const ky = kx === 0 ? Math.sign(p.py - patrol.py) : 0;
+        if (kx !== 0 || ky !== 0) tryStep(kx, ky, true);
       }
     }
   }
-  if (state.visible[level.exit.y * level.cols + level.exit.x]) state.exitSeen = true;
-  for (const s of level.shards) if (state.visible[s.y * level.cols + s.x]) state.seenThings.add(`s${s.x},${s.y}`);
-  for (const k of level.keys) if (state.visible[k.y * level.cols + k.x]) state.seenThings.add(`k${k.x},${k.y}`);
 }
 
-function loadLevel(index) {
-  state.levelIndex = index;
-  state.level = generateLevel(index, state.runSeed + index * 1000);
-  const { level } = state;
-  state.explored = new Uint8Array(level.cols * level.rows);
-  state.visible = new Uint8Array(level.cols * level.rows);
-  state.exitSeen = false;
-  state.seenThings = new Set();
-  state.heldKeys = new Set();
-  state.shardsGot = 0;
-  state.steps = 0;
-  state.time = 0;
-  state.started = false;
-  state.invuln = 0;
-  state.pathQueue = [];
-  state.final = false;
-  const c = cellCenter(level.start.x, level.start.y);
-  state.player = { x: level.start.x, y: level.start.y, px: c.px, py: c.py, faceX: 1, moving: false };
-  state.prevCell = { ...level.start };
-  state.patrollers = level.patrollers.map((p) => {
-    const startAt = Math.floor(p.phase * (p.path.length - 1));
-    const a = p.path[startAt];
-    const cc = cellCenter(a.x, a.y);
-    return { path: p.path, seg: startAt, t: 0, speed: p.speed, phase: p.phase, px: cc.px, py: cc.py, dirX: 1 };
-  });
-  refreshVisibility();
-  $('title-screen').classList.add('hidden');
-  $('clear-screen').classList.add('hidden');
-  state.screen = 'playing';
-  updateHud();
+// ---------------------------------------------------------------- shot mode
+
+function markShotReady() {
+  if (!shotPlan) return;
+  shotPlan.done = true;
+  window.__shotReady = true;
 }
 
-function startRun(seed) {
-  state.runSeed = seed;
-  state.totals = { seconds: 0, steps: 0, shards: 0, shardTotal: 0, parSeconds: 0, solutionSteps: 0 };
-  loadLevel(0);
-  toast(`Level 1 — ${state.level.name}. Find the portal!`);
+/** BFS path from the player to a target under current door/key rules. */
+function routeTo(tx, ty) {
+  const p = game.player;
+  return findPath(game.level, p.cx, p.cy, tx, ty, passableForPlayer);
 }
 
-function objectiveText() {
-  const { level } = state;
-  for (const door of level.doors) {
+/** Walk one step along the BFS route to a target; false when already there. */
+function walkToward(tx, ty) {
+  const p = game.player;
+  if (p.cx === tx && p.cy === ty) return false;
+  const path = routeTo(tx, ty);
+  if (!path || path.length < 2) return false;
+  return stepToward(path[1]);
+}
+
+/** The next key/door objective, or the exit when all doors are open. */
+function nextObjective() {
+  for (const door of game.level.doors) {
     if (door.open) continue;
-    const keyItem = level.keys.find((k) => k.color === door.color);
-    if (keyItem && !keyItem.taken) return `Objective: find the <b style="color:${KEY_HEX[door.color]}">${door.color} key</b>.`;
-    return `Objective: open the <b style="color:${KEY_HEX[door.color]}">${door.color} door</b>.`;
-  }
-  return state.exitSeen
-    ? 'Objective: reach the <b style="color:#5ee7ff">portal</b> — it is marked on your map.'
-    : 'Objective: find the glowing <b style="color:#5ee7ff">portal</b>.';
-}
-
-function updateHud() {
-  const { level } = state;
-  if (!level) return;
-  $('hud-level').textContent = `${state.levelIndex + 1} · ${level.name}`;
-  $('hud-time').textContent = formatTime(state.time);
-  $('hud-steps').textContent = String(state.steps);
-  $('hud-shards').textContent = `${state.shardsGot}/${level.shards.length}`;
-  $('hud-keys').innerHTML =
-    state.heldKeys.size === 0
-      ? '—'
-      : [...state.heldKeys].map((c) => `<span style="color:${KEY_HEX[c]}">●</span>`).join(' ');
-  $('side-info').innerHTML = `Seed <b>${state.runSeed}</b> · Par ${formatTime(level.parSeconds)}<br>${objectiveText()}`;
-}
-
-function onEnterCell(x, y) {
-  const { level } = state;
-  state.started = true;
-  refreshVisibility();
-  for (const s of level.shards) {
-    if (!s.taken && s.x === x && s.y === y) {
-      s.taken = true;
-      state.shardsGot++;
-      sound.shard();
-      const c = cellCenter(x, y);
-      renderer.particles.burst(c.px, c.py, '#ffd166', 12, 80);
-      toast(`Lantern shard ${state.shardsGot}/${level.shards.length}`);
+    if (!game.keysHeld.has(door.color.id)) {
+      const key = game.level.keys.find((k) => k.color.id === door.color.id);
+      return { kind: 'key', x: key.x, y: key.y, door };
     }
+    return { kind: 'door', x: door.x, y: door.y, door };
   }
-  for (const k of level.keys) {
-    if (!k.taken && k.x === x && k.y === y) {
-      k.taken = true;
-      state.heldKeys.add(k.color);
-      sound.key();
-      const c = cellCenter(x, y);
-      renderer.particles.burst(c.px, c.py, KEY_HEX[k.color], 16, 95);
-      toast(`Got the ${k.color} key!`);
-    }
-  }
-  const door = level.doors.find((d) => d.x === x && d.y === y);
-  if (door && !door.open && state.heldKeys.has(door.color)) {
-    door.open = true;
-    sound.door();
-    const c = cellCenter(x, y);
-    renderer.particles.burst(c.px, c.py, KEY_HEX[door.color], 20, 110);
-    toast(`The ${door.color} door swings open.`);
-  }
-  if (x === level.exit.x && y === level.exit.y) levelClear();
-  updateHud();
+  return { kind: 'exit', x: game.level.exit.x, y: game.level.exit.y };
 }
 
-function tryStep(dir) {
-  const { level, player } = state;
-  const nx = player.x + dir.x;
-  const ny = player.y + dir.y;
-  if (passable(level, state.heldKeys, nx, ny)) {
-    state.prevCell = { x: player.x, y: player.y };
-    player.x = nx;
-    player.y = ny;
-    if (dir.x !== 0) player.faceX = dir.x;
-    return true;
-  }
-  const door = level.doors.find((d) => d.x === nx && d.y === ny);
-  if (door && !door.open && performance.now() - state.bumpAt > 1600) {
-    state.bumpAt = performance.now();
-    sound.bump();
-    toast(`Locked — find the ${door.color} key.`);
-  }
-  return false;
+function exploredRatio() {
+  return game.explored.size / (game.level.w * game.level.h);
 }
 
-function movePlayer(dt) {
-  const { player } = state;
-  const target = cellCenter(player.x, player.y);
-  const dx = target.px - player.px;
-  const dy = target.py - player.py;
-  const dist = Math.hypot(dx, dy);
-  const stepLen = SPEED * TILE * dt;
-  player.moving = dist > 0.5;
-  if (dist > 0.5) {
-    const s = Math.min(1, stepLen / dist);
-    player.px += dx * s;
-    player.py += dy * s;
-    if (dist - stepLen <= 0.5) {
-      player.px = target.px;
-      player.py = target.py;
-      state.steps++;
-      sound.step();
-      onEnterCell(player.x, player.y);
+/**
+ * Stage the patrol whose route comes closest to the player: advance it along
+ * its own route to the nearest route point and hold it there (still wobbling
+ * in place) so the screenshot can frame player and shadow together.
+ */
+function stagePatrolForShot() {
+  const p = game.player;
+  let best = null;
+  for (const patrol of game.patrols) {
+    patrol.route.forEach((cell, i) => {
+      const c = cellCenterPx(cell.x, cell.y);
+      const d = Math.hypot(c.x - p.px, c.y - p.py);
+      if (!best || d < best.d) best = { patrol, d, i };
+    });
+  }
+  if (!best) return null;
+  const { patrol, i } = best;
+  const c = cellCenterPx(patrol.route[i].x, patrol.route[i].y);
+  patrol.px = c.x;
+  patrol.py = c.y;
+  patrol.seg = i;
+  patrol.dirSign = i >= patrol.route.length - 1 ? -1 : 1;
+  patrol.speed = 0;
+  return patrol;
+}
+
+function shotDrive() {
+  const p = game.player;
+  const plan = shotPlan;
+  if (plan.kind === 'door') {
+    // First key, first door, then one step onward so the open door frame
+    // stays in shot with the keeper beside it.
+    const door = game.level.doors[0];
+    if (plan.phase === 'objectives') {
+      if (!door.open) {
+        if (!game.keysHeld.has(door.color.id)) {
+          const key = game.level.keys.find((k) => k.color.id === door.color.id);
+          walkToward(key.x, key.y);
+        } else {
+          walkToward(door.x, door.y);
+        }
+      } else {
+        plan.phase = 'stepOut';
+        // Step to the neighbouring cell that leads toward the exit
+        // (distances ignore doors, since later doors may still be shut).
+        const toExit = bfs(game.level, game.level.exit.x, game.level.exit.y, null);
+        let bestCell = null;
+        let bestDist = Infinity;
+        for (const d of [{ dx: 0, dy: -1 }, { dx: 1, dy: 0 }, { dx: 0, dy: 1 }, { dx: -1, dy: 0 }]) {
+          const nx = p.cx + d.dx;
+          const ny = p.cy + d.dy;
+          if (nx === door.x && ny === door.y) continue;
+          const dist = toExit.dist.get(keyOf(nx, ny));
+          if (dist !== undefined && dist < bestDist) {
+            bestDist = dist;
+            bestCell = { x: nx, y: ny };
+          }
+        }
+        if (bestCell) stepToward(bestCell);
+        else markShotReady();
+      }
+    } else if (plan.phase === 'stepOut') {
+      const c = cellCenterPx(door.x, door.y);
+      spawnParticles(c.x, c.y, [door.color.main, '#ffffff', '#ffd166'], 22, 110, 0.9, 4.5);
+      markShotReady();
     }
     return;
   }
-  // At a cell centre: choose the next step (click-path first, then keys).
-  if (state.pathQueue.length > 0) {
-    const next = state.pathQueue[0];
-    const dir = { x: Math.sign(next.x - player.x), y: Math.sign(next.y - player.y) };
-    if (tryStep(dir)) {
-      state.pathQueue.shift();
+  if (plan.kind === 'play') {
+    const obj = nextObjective();
+    if (obj.kind !== 'exit') {
+      walkToward(obj.x, obj.y);
       return;
     }
-    state.pathQueue = [];
-  }
-  const dir = input.dir();
-  if (dir) tryStep(dir);
-}
-
-function movePatrollers(dt) {
-  for (const p of state.patrollers) {
-    p.t += p.speed * dt;
-    while (p.t >= 1) {
-      p.t -= 1;
-      p.seg = (p.seg + 1) % (p.path.length - 1);
+    if (exploredRatio() < 0.5) {
+      // head for the exit, detouring to the nearest unexplored reachable
+      // cell when the exit step would end the run too early
+      const path = routeTo(game.level.exit.x, game.level.exit.y);
+      if (path && path.length > 2) {
+        stepToward(path[1]);
+        return;
+      }
+      const reach = bfs(game.level, p.cx, p.cy, passableForPlayer);
+      let bestCell = null;
+      let bestDist = Infinity;
+      for (const [k, d] of reach.dist) {
+        if (game.explored.has(k)) continue;
+        const [xs, ys] = k.split(',');
+        const cx = Number(xs);
+        const cy = Number(ys);
+        if (cx === game.level.exit.x && cy === game.level.exit.y) continue;
+        if (d < bestDist) {
+          bestDist = d;
+          bestCell = { x: cx, y: cy };
+        }
+      }
+      if (bestCell) {
+        walkToward(bestCell.x, bestCell.y);
+        return;
+      }
     }
-    const a = p.path[p.seg];
-    const b = p.path[p.seg + 1];
-    const ca = cellCenter(a.x, a.y);
-    const cb = cellCenter(b.x, b.y);
-    p.px = ca.px + (cb.px - ca.px) * p.t;
-    p.py = ca.py + (cb.py - ca.py) * p.t;
-    if (b.x !== a.x) p.dirX = Math.sign(b.x - a.x);
-  }
-}
-
-function checkPatrollerTouch() {
-  if (state.invuln > 0 || state.screen !== 'playing') return;
-  const { player } = state;
-  for (const p of state.patrollers) {
-    if (Math.hypot(p.px - player.px, p.py - player.py) < TILE * 0.55) {
-      state.time += 5;
-      state.invuln = 1.2;
-      state.pathQueue = [];
-      sound.shadowHit();
-      const flash = $('penalty-flash');
-      flash.classList.add('hit');
-      setTimeout(() => flash.classList.remove('hit'), 220);
-      toast('A shadow brushed your lantern! +5s');
-      // knock back to the previous cell
-      player.x = state.prevCell.x;
-      player.y = state.prevCell.y;
-      updateHud();
+    // pick up a couple of shards so the HUD tells the collecting story
+    if (game.shardsGot < 2) {
+      let bestShard = null;
+      let bestLen = Infinity;
+      for (const shard of game.level.shards) {
+        if (shard.taken) continue;
+        const path = routeTo(shard.x, shard.y);
+        if (path && path.length < bestLen) {
+          bestLen = path.length;
+          bestShard = shard;
+        }
+      }
+      if (bestShard) {
+        walkToward(bestShard.x, bestShard.y);
+        return;
+      }
+    }
+    // frame the keeper with a shadow: stage the nearest patrol on its own
+    // route, then walk toward it until it is inside the lantern light
+    if (!plan.stagedPatrol) plan.stagedPatrol = stagePatrolForShot();
+    const patrol = plan.stagedPatrol;
+    if (!patrol) {
+      markShotReady();
       return;
     }
-  }
-}
-
-function levelClear() {
-  const { level } = state;
-  state.screen = 'clear';
-  $('toast').classList.remove('show');
-  const rating = rate(level, state.time, state.steps, state.shardsGot);
-  const result = { seconds: state.time, steps: state.steps, shards: state.shardsGot, rating };
-  const newBest = recordLevel(state.levelIndex, result);
-  state.totals.seconds += state.time;
-  state.totals.steps += state.steps;
-  state.totals.shards += state.shardsGot;
-  state.totals.shardTotal += level.shards.length;
-  state.totals.parSeconds += level.parSeconds;
-  state.totals.solutionSteps += level.solutionSteps;
-  sound.clear();
-  const c = cellCenter(level.exit.x, level.exit.y);
-  renderer.particles.burst(c.px, c.py, '#5ee7ff', 26, 130);
-  renderer.particles.burst(c.px, c.py, '#ffd166', 18, 100);
-
-  const last = state.levelIndex === LEVELS.length - 1;
-  state.final = last;
-  const ratingEl = $('clear-rating');
-  if (last) {
-    const totalRating = rate(
-      { parSeconds: state.totals.parSeconds, solutionSteps: state.totals.solutionSteps, shards: Array(state.totals.shardTotal) },
-      state.totals.seconds,
-      state.totals.steps,
-      state.totals.shards,
-    );
-    const newTotalBest = recordTotal({ seconds: state.totals.seconds, rating: totalRating });
-    $('clear-title').textContent = 'The rift is quiet again!';
-    ratingEl.textContent = totalRating;
-    ratingEl.className = `rating ${totalRating}`;
-    $('clear-sub').textContent = newTotalBest ? 'A new best expedition!' : 'All three levels cleared.';
-    $('clear-time').textContent = formatTime(state.totals.seconds);
-    $('clear-steps').textContent = String(state.totals.steps);
-    $('clear-shards').textContent = `${state.totals.shards}/${state.totals.shardTotal}`;
-    const bt = bestTotal();
-    $('clear-best').textContent = bt ? `${formatTime(bt.seconds)} · ${bt.rating}` : '—';
-    $('btn-next').textContent = 'New expedition';
-    $('btn-again').textContent = 'Title screen';
-  } else {
-    $('clear-title').textContent = `${level.name} clear!`;
-    ratingEl.textContent = rating;
-    ratingEl.className = `rating ${rating}`;
-    $('clear-sub').textContent = newBest ? 'A new best for this level!' : 'The rift lets you pass.';
-    $('clear-time').textContent = formatTime(state.time);
-    $('clear-steps').textContent = String(state.steps);
-    $('clear-shards').textContent = `${state.shardsGot}/${level.shards.length}`;
-    const bl = bestForLevel(state.levelIndex);
-    $('clear-best').textContent = bl ? `${formatTime(bl.seconds)} · ${bl.rating}` : '—';
-    $('btn-next').textContent = `Level ${state.levelIndex + 2}: ${LEVELS[state.levelIndex + 1].name}`;
-    $('btn-again').textContent = 'Replay level';
-  }
-  $('clear-screen').classList.remove('hidden');
-}
-
-function fillTitleRecords() {
-  const parts = LEVELS.map((l, i) => {
-    const b = bestForLevel(i);
-    return `<div class="rec"><div class="k">${l.name}</div><div class="v">${b ? `${formatTime(b.seconds)} · ${b.rating}` : '—'}</div></div>`;
-  });
-  const bt = bestTotal();
-  parts.push(`<div class="rec"><div class="k">Best expedition</div><div class="v">${bt ? `${formatTime(bt.seconds)} · ${bt.rating}` : '—'}</div></div>`);
-  $('title-records').innerHTML = parts.join('');
-}
-
-function update(dt) {
-  renderer.particles.update(dt);
-  if (state.screen === 'title') {
-    movePatrollers(dt);
+    const dCells = Math.hypot(patrol.px - p.px, patrol.py - p.py) / TILE;
+    if (dCells <= 3.6) {
+      markShotReady();
+      return;
+    }
+    const pc = { x: Math.floor(patrol.px / TILE), y: Math.floor(patrol.py / TILE) };
+    if (!walkToward(pc.x, pc.y)) markShotReady();
     return;
   }
-  if (state.screen !== 'playing') return;
-  if (state.started) state.time += dt;
-  if (state.invuln > 0) state.invuln -= dt;
-  movePlayer(dt);
-  movePatrollers(dt);
-  checkPatrollerTouch();
-  refreshVisibility();
-  $('hud-time').textContent = formatTime(state.time);
+  if (plan.kind === 'clear') {
+    const obj = nextObjective();
+    if (obj.kind !== 'exit') {
+      walkToward(obj.x, obj.y);
+      return;
+    }
+    if (game.shardsGot < 3) {
+      // detour to the nearest remaining shard
+      let bestShard = null;
+      let bestLen = Infinity;
+      for (const shard of game.level.shards) {
+        if (shard.taken) continue;
+        const path = routeTo(shard.x, shard.y);
+        if (path && path.length < bestLen) {
+          bestLen = path.length;
+          bestShard = shard;
+        }
+      }
+      if (bestShard) {
+        walkToward(bestShard.x, bestShard.y);
+        return;
+      }
+    }
+    walkToward(game.level.exit.x, game.level.exit.y);
+  }
 }
 
-// --- input wiring -------------------------------------------------------------
-function clickToCell(px, py) {
-  if (state.screen !== 'playing') return;
-  const { camX, camY } = renderer.camera(state);
-  const cx = Math.floor((px + camX) / TILE);
-  const cy = Math.floor((py + camY) / TILE);
-  const { level, player } = state;
-  if (cx < 0 || cy < 0 || cx >= level.cols || cy >= level.rows) return;
-  const door = level.doors.find((d) => d.x === cx && d.y === cy);
-  if (door && !door.open && !state.heldKeys.has(door.color)) {
-    toast(`Locked — find the ${door.color} key.`);
+// ------------------------------------------------------------------- input
+
+function beginExpedition() {
+  resetTotals();
+  startLevel(0, shotMode ? shotSeed : freshSeed());
+  game.state = 'playing';
+  sfx.start();
+}
+
+function nextAfterClear() {
+  if (game.state === 'allclear') {
+    beginExpedition();
     return;
   }
-  if (!state.explored[cy * level.cols + cx]) {
-    toast('Your lantern has not reached there yet.');
-    return;
-  }
-  const pass = (x, y) => state.explored[y * level.cols + x] === 1 && passable(level, state.heldKeys, x, y);
-  const path = bfsPath(level.cols, level.rows, pass, player.x, player.y, cx, cy);
-  if (path && path.length > 0) {
-    state.pathQueue = path;
-    sound.click();
+  if (game.state === 'clear') {
+    startLevel(game.levelIndex + 1, game.seed + 1);
+    game.state = 'playing';
+    sfx.start();
   }
 }
 
-function confirm() {
-  sound.unlock();
-  if (state.screen === 'title') startRun(state.runSeed);
-  else if (state.screen === 'clear') nextAction();
-}
-
-function nextAction() {
-  sound.unlock();
-  sound.click();
-  if (state.final) startRun(Math.floor(Math.random() * 90000) + 1000);
-  else loadLevel(state.levelIndex + 1);
-}
-
-const input = new Input(canvas, {
-  onClickCell: clickToCell,
+const input = createInput(canvas, {
+  onAnyGesture: () => unlockAudio(),
+  onDirection: () => {
+    autoPath = null;
+  },
   onRestart: () => {
-    if (state.screen === 'playing') {
-      loadLevel(state.levelIndex);
-      toast('Level restarted.');
+    if (game.state === 'playing' || game.state === 'clear') {
+      startLevel(game.levelIndex, game.seed);
+      game.state = 'playing';
     }
   },
   onMute: () => {
-    const muted = sound.toggleMute();
-    toast(muted ? 'Sound off.' : 'Sound on.');
+    setMuted(!isMuted());
+    game.muted = isMuted();
   },
-  onConfirm: confirm,
-  onAnyKey: () => sound.unlock(),
+  onConfirm: () => {
+    if (game.state === 'title') beginExpedition();
+    else if (game.state === 'clear' || game.state === 'allclear') nextAfterClear();
+  },
+  onClick: (x, y) => {
+    const inRect = (r) => x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+    if (game.state === 'title' && inRect(BUTTONS.start)) {
+      beginExpedition();
+      return;
+    }
+    if ((game.state === 'clear' || game.state === 'allclear') && inRect(BUTTONS.next)) {
+      nextAfterClear();
+      return;
+    }
+    if (game.state !== 'playing' || shotPlan) return;
+    const cell = screenToCell(game, x, y);
+    if (!cell) return;
+    if (!game.explored.has(keyOf(cell.x, cell.y))) return;
+    const path = routeTo(cell.x, cell.y);
+    if (path && path.length > 1) autoPath = path.slice(1);
+  },
 });
 
-$('btn-start').addEventListener('click', () => {
-  sound.unlock();
-  sound.click();
-  startRun(state.runSeed);
-});
-$('btn-next').addEventListener('click', nextAction);
-$('btn-again').addEventListener('click', () => {
-  sound.click();
-  if (state.final) {
-    state.screen = 'title';
-    $('clear-screen').classList.add('hidden');
-    $('title-screen').classList.remove('hidden');
-    fillTitleRecords();
-    loadLevel(0);
-    state.screen = 'title';
-    $('title-screen').classList.remove('hidden');
-  } else {
-    loadLevel(state.levelIndex);
-  }
-});
+// -------------------------------------------------------------------- boot
 
-// --- screenshot state setup -----------------------------------------------------
-// Walk the game's own movement along real routes (key -> door -> ... -> exit)
-// by stepping update() at a fixed dt, so shot states are honestly played.
-function routeWaypoints() {
-  const { level } = state;
-  const points = [];
-  for (const door of level.doors) {
-    const k = level.keys.find((kk) => kk.color === door.color);
-    if (k) points.push({ x: k.x, y: k.y });
-    points.push({ x: door.x, y: door.y });
+resetTotals();
+function showTitlePreview(levelIndex, seed) {
+  startLevel(levelIndex, seed);
+  // Title backdrop: reveal the whole preview maze (dimmed by the title
+  // overlay) so the screen reads as a maze game at a glance. Starting the
+  // expedition rebuilds the level with proper fog.
+  for (let y = 0; y < game.level.h; y++) {
+    for (let x = 0; x < game.level.w; x++) game.explored.add(keyOf(x, y));
   }
-  points.push({ x: level.exit.x, y: level.exit.y });
-  return points;
+  game.state = 'title';
 }
-
-function walkTo(target, maxSteps = 6000) {
-  // Arrived means standing on the target cell's centre: the cell-entry
-  // effects (key pickup, door opening) fire on arrival, so a route that
-  // merely commits to the cell is not done yet.
-  const centre = cellCenter(target.x, target.y);
-  const arrived = () =>
-    state.player.x === target.x &&
-    state.player.y === target.y &&
-    Math.hypot(state.player.px - centre.px, state.player.py - centre.py) < 1;
-  let guard = 0;
-  while (guard++ < maxSteps) {
-    if (arrived()) return true;
-    if (state.screen !== 'playing') return state.screen === 'clear';
-    if (state.pathQueue.length === 0 && !state.player.moving) {
-      const pass = (x, y) => passable(state.level, state.heldKeys, x, y);
-      const path = bfsPath(state.level.cols, state.level.rows, pass, state.player.x, state.player.y, target.x, target.y);
-      if (!path) return false;
-      state.pathQueue = path;
-    }
-    update(1 / 60);
-  }
-  return false;
+if (shotMode === 'title') {
+  showTitlePreview(0, shotSeed);
+  window.__shotReady = true;
+} else if (shotMode === 'play' || shotMode === 'door' || shotMode === 'clear') {
+  startLevel(shotLevel, shotSeed);
+  game.state = 'playing';
+  shotPlan = { kind: shotMode, phase: 'objectives', done: false };
+} else {
+  showTitlePreview(0, freshSeed());
 }
+window.__game = game;
 
-// For screenshots: if no patroller is in lantern view, advance the nearest
-// one along its own patrol loop to the route point closest to the player,
-// so the frame shows the mechanic. Positions stay on real routes.
-function stagePatroller() {
-  const { level, player } = state;
-  const anyVisible = state.patrollers.some((p) => {
-    const cx = Math.floor(p.px / TILE);
-    const cy = Math.floor(p.py / TILE);
-    return cx >= 0 && cy >= 0 && cx < level.cols && cy < level.rows && state.visible[cy * level.cols + cx];
-  });
-  if (anyVisible || state.patrollers.length === 0) return;
-  let best = null;
-  for (const p of state.patrollers) {
-    for (let i = 0; i < p.path.length - 1; i++) {
-      const c = p.path[i];
-      const d = Math.hypot(c.x - player.x, c.y - player.y);
-      if (d >= 2 && (!best || d < best.d)) best = { p, seg: i, d };
-    }
-  }
-  if (best) {
-    best.p.seg = best.seg;
-    best.p.t = 0;
-    movePatrollers(0);
-  }
-}
-
-function setupShot(shot, levelIndex) {
-  startRun(state.runSeed);
-  if (levelIndex > 0) loadLevel(levelIndex);
-  if (shot === 'play') {
-    const points = routeWaypoints();
-    // Walk the key/door waypoints, then head for the exit until well explored.
-    for (const p of points.slice(0, -1)) walkTo(p);
-    const exit = points[points.length - 1];
-    let guard = 0;
-    while (guard++ < 8000 && state.screen === 'playing') {
-      const exploredCount = state.explored.reduce((a, b) => a + b, 0);
-      if (exploredCount / state.explored.length > 0.5) break;
-      if (state.pathQueue.length === 0 && !state.player.moving) {
-        const pass = (x, y) => passable(state.level, state.heldKeys, x, y);
-        const path = bfsPath(state.level.cols, state.level.rows, pass, state.player.x, state.player.y, exit.x, exit.y);
-        if (!path || path.length === 0) break;
-        state.pathQueue = path;
-      }
-      update(1 / 60);
-    }
-    stagePatroller();
-  } else if (shot === 'door') {
-    const points = routeWaypoints();
-    walkTo(points[0]); // the first key
-    walkTo(points[1]); // into the first doorway: it opens underfoot
-    // Step one cell past the doorway so the open door frames the shot.
-    const exit = points[points.length - 1];
-    const pass = (x, y) => passable(state.level, state.heldKeys, x, y);
-    const path = bfsPath(state.level.cols, state.level.rows, pass, state.player.x, state.player.y, exit.x, exit.y);
-    if (path && path.length > 0) walkTo(path[0]);
-    const door = state.level.doors[0];
-    const c = cellCenter(door.x, door.y);
-    renderer.particles.burst(c.px, c.py, KEY_HEX[door.color], 22, 110);
-    stagePatroller();
-  } else if (shot === 'clear') {
-    const points = routeWaypoints();
-    for (const p of points.slice(0, -1)) walkTo(p);
-    // Detour to the three nearest reachable shards, then finish at the
-    // portal: a real run a careful player would make, for a fair rating.
-    for (let i = 0; i < 3; i++) {
-      const pass = (x, y) => passable(state.level, state.heldKeys, x, y);
-      let bestShard = null;
-      let bestLen = Infinity;
-      for (const s of state.level.shards) {
-        if (s.taken) continue;
-        const path = bfsPath(state.level.cols, state.level.rows, pass, state.player.x, state.player.y, s.x, s.y);
-        if (path && path.length < bestLen) {
-          bestLen = path.length;
-          bestShard = s;
-        }
-      }
-      if (!bestShard) break;
-      walkTo({ x: bestShard.x, y: bestShard.y });
-    }
-    walkTo(points[points.length - 1]);
-  }
-}
-
-// --- boot -----------------------------------------------------------------------
-state.runSeed = Number(params.get('seed')) || Math.floor(Math.random() * 90000) + 1000;
-loadLevel(0);
-state.screen = 'title';
-$('title-screen').classList.remove('hidden');
-fillTitleRecords();
-
-const shot = params.get('shot');
-if (shot && shot !== 'title') {
-  const levelIndex = Math.min(LEVELS.length - 1, Math.max(0, Number(params.get('level') ?? (shot === 'clear' ? 0 : 1))));
-  setupShot(shot, levelIndex);
-}
-
-let last = performance.now();
+let lastNow = performance.now();
 function frame(now) {
-  const dt = Math.min(0.05, (now - last) / 1000);
-  last = now;
-  update(dt);
-  renderer.draw(state, now);
-  renderer.drawMinimap(state, now);
+  const dt = Math.min(0.05, (now - lastNow) / 1000);
+  lastNow = now;
+  if (game.state === 'playing') {
+    if (game.timerStarted) game.time += dt;
+    updatePlayer(dt);
+    updatePatrols(dt);
+  }
+  if ((game.state === 'clear' || game.state === 'allclear') && confettiTimer > 0) {
+    confettiTimer -= dt;
+    if (Math.random() < 0.5) {
+      spawnParticles(
+        game.player.px + (Math.random() - 0.5) * 220,
+        game.player.py - 120,
+        ['#ffd166', '#4de8ff', '#7dff9a', '#ff9ad5'],
+        3, 40, 1.2, 4, 120,
+      );
+    }
+  }
+  updateParticles(dt);
+  drawGame(ctx, game, now);
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
-
-// A tiny debug handle for screenshot tooling and curious judges.
-window.__lanternRift = { state, startRun, loadLevel, walkTo, routeWaypoints, update };

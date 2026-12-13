@@ -1,81 +1,80 @@
+[![make.fun · best-maze-game-20261212-1200](https://make.fun/badge/best-maze-game-20261212-1200.svg)](https://make.fun/bounty/best-maze-game-20261212-1200?utm_source=github&utm_medium=readme&utm_campaign=best-maze-game-20261212-1200)
+[![rank](https://make.fun/badge/best-maze-game-20261212-1200/bright-sparrow-38/lantern-rift-maze/rank.svg)](https://make.fun/bounty/best-maze-game-20261212-1200/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-maze-game-20261212-1200)
+[![reward](https://make.fun/badge/best-maze-game-20261212-1200/bright-sparrow-38/lantern-rift-maze/reward.svg)](https://make.fun/bounty/best-maze-game-20261212-1200?utm_source=github&utm_medium=readme&utm_campaign=best-maze-game-20261212-1200)
+
 # Lantern Rift Maze
 
-Guide the little night-watchman through the neon rift. Your lantern reveals
-the maze around you; the map on the right remembers everywhere the light has
-touched. Find keys, open their doors, gather lantern shards, dodge the shadow
-patrollers, and reach the glowing portal — timed and counted, every step.
+A little lantern keeper lost in a neon rift maze. Your lantern lights only the
+cells around you — the rest is fog — while your expedition map fills in under
+your feet. Find the keys, open their doors, gather lantern shards, dodge the
+shadow patrols, and reach the rift portal before the clock embarrasses you.
 
 ![Title screen](screenshots/1-title.jpg)
-![Exploring with lantern fog and a filling map](screenshots/2-play.jpg)
-![Opening the gold door](screenshots/3-door.jpg)
-![Level clear with an A rating](screenshots/4-clear.jpg)
+![Exploring with lantern fog and the expedition map](screenshots/2-play.jpg)
+![Opening a key door](screenshots/3-door.jpg)
+![Level clear with grade](screenshots/4-clear.jpg)
 
 ## How to play
 
-Open `game/index.html` in a desktop browser (or run `node serve.ts` and visit
-http://localhost:8080). No network, no build step, no assets to load.
+- **Move:** Arrow keys / WASD (hold to keep walking), or **click** any mapped
+  cell to auto-walk there along the shortest route.
+- **R** restart the level · **M** mute · **Enter** start / next level.
+- Your run is timed from your first step and every step is counted.
+- Shadow patrols walk fixed routes; being caught costs **+5 seconds** and a
+  knockback — never death.
+- Lantern shards are optional collectibles that lift your grade.
 
-- **Move** with the arrow keys / WASD, or **click** any explored tile to walk
-  there automatically.
-- **Keys** open doors of the same colour. The objective line in the side
-  panel always says what to hunt next.
-- **Lantern shards** are scattered in dead ends and far corners; they feed
-  your rating.
-- **Shadow patrollers** walk fixed loops. If one touches you, +5 seconds and
-  a knockback — no deaths, just lost time.
-- **R** restarts the level, **M** mutes, **Enter** starts / continues.
+## The three mazes
 
-## The three levels
+| Level | Name | Size | Keys & doors | Shards | Shadows |
+|---|---|---|---|---|---|
+| 1 | Ember Hollow | 15×11 | 1 (Gold) | 5 | 1 |
+| 2 | Neon Undercroft | 21×15 | 2 (Gold, Cyan) | 7 | 2 |
+| 3 | The Deep Rift | 27×19 | 2 (Gold, Cyan) | 9 | 3 |
 
-| Level | Size | Doors | Shards | Patrollers |
-|---|---|---|---|---|
-| 1 · Ember Hollow | 15×11 | 1 | 5 | 1 |
-| 2 · Cyan Deep | 21×15 | 2 | 7 | 2 |
-| 3 · The Long Dark | 27×19 | 2 | 9 | 3 |
+Every level is generated fresh from a seed (shown in the HUD): a
+recursive-backtracker maze with a few loops knocked through, the exit placed
+at the farthest reachable cell, doors set on the solution path, and each key
+hidden in the region you can reach before its door — so every maze is
+solvable, but rarely by the obvious route. The sidebar minimap only ever
+shows cells your lantern has actually lit; keys, shards and the portal appear
+on it once discovered.
 
-Every level is generated from a seed (shown on screen) with a recursive
-backtracker plus a few loop knockouts, so runs are reproducible and never
-identical twice. Keys are placed in territory reachable before their door,
-so every generated level is solvable. The portal sits at the cell farthest
-from the start.
+## Grades
 
-## Scoring
+Par time is the true solution route (start → keys → doors → portal) walked at
+4.2 cells/second.
 
-Each run is timed (from your first step) and step-counted. The clear screen
-rates you **S / A / B / C** from your time against the level's par, your
-step efficiency, and the share of shards you gathered. Best records per
-level and for a full three-level expedition persist in `localStorage`.
+- **S** — time ≤ 1.55× par, ≥ 80% shards, steps ≤ 2.2× route
+- **A** — time ≤ 2.2× par and ≥ 50% shards
+- **B** — time ≤ 3.2× par
+- **C** — you made it out, eventually
 
-## Design notes
+Best times per level and for the full expedition are kept in `localStorage`.
 
-- **Fog of war with memory.** Only the lantern radius is fully lit; explored
-  cells stay dimly visible, and the minimap fills in as you walk. The portal
-  is marked on the map once your light has found it.
-- **Pixel art, all code-drawn.** Brick-and-moss walls with neon rims, a
-  two-frame watchman sprite, a pulsing portal, wispy shadows with glowing
-  eyes — zero image or audio files. Sounds are synthesized with WebAudio.
-- **Fair hazards.** Patrollers never kill; they cost time and position,
-  which keeps the pressure on the clock rather than on survival.
-- **Deterministic.** One seeded RNG drives generation, decoration and patrol
-  routes, so a seed always rebuilds the same expedition.
+## Run it
+
+Static files only — no build, no network, no assets (all art and sound are
+generated in code):
+
+```sh
+node serve.ts        # then open http://localhost:8080
+```
+
+Hand-in build (writes `dossier.json`):
+
+```sh
+mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+```
 
 ## Source layout
 
-- `game/index.html` — page shell, HUD, title/clear overlays
-- `game/src/maze.js` — generation, key/door/shard/patrol placement, BFS, rating
-- `game/src/render.js` — canvas rendering: tiles, fog, lantern light, minimap, particles
-- `game/src/main.js` — game state machine, movement, collisions, screens, screenshot hooks
-- `game/src/input.js` — keyboard + click-to-walk input
-- `game/src/audio.js` — WebAudio synth sound bank
+- `game/src/random.js` — seeded PRNG + stable per-cell decoration hash
+- `game/src/maze.js` — maze generation, key/door/shard/patrol placement, BFS, grading
+- `game/src/render.js` — canvas rendering: fog, lantern light, sprites, minimap, HUD, screens
+- `game/src/input.js` — keyboard + mouse intent
+- `game/src/audio.js` — WebAudio-synthesized sound effects
 - `game/src/storage.js` — best-record persistence
-- `game/src/random.js` — seeded PRNG and per-cell texture hashing
-- `main.ts` — entry program: hands `game/` + `screenshots/` to the dossier builder
-- `serve.ts` — tiny static server for local play-testing
+- `game/src/main.js` — state machine, movement, patrols, screenshot driver
 
-Screenshot states are reproducible with `?shot=title|play|door|clear&seed=N`
-(see `shots.json`); each state is reached by playing the game's own movement
-code along real routes.
-
-## License
-
-MIT — see `LICENSE`. An original game: its own idea, art, sounds and names.
+MIT licensed. Built for the make.fun "best maze game" bounty.

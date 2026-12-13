@@ -1,76 +1,73 @@
 // storage.js — best-record persistence for Lantern Rift Maze.
-// Records live in localStorage; when it is unavailable (private mode, file
-// restrictions) the game falls back to an in-memory store so nothing breaks.
+//
+// Records live in localStorage: one best per level (fastest clear, with its
+// steps/shards/grade) and one best full-expedition total. Every access is
+// guarded so private-mode or file:// quirks degrade to "no records" instead
+// of breaking play.
 
-const STORAGE_KEY = 'lantern-rift-maze.records.v1';
-const RATING_RANK = { S: 4, A: 3, B: 2, C: 1 };
+import { GRADE_RANK } from './maze.js';
 
-let memoryFallback = null;
+const KEY = 'lantern-rift-maze-best-v1';
 
-function readAll() {
+function load() {
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (raw) return JSON.parse(raw);
+    const raw = window.localStorage.getItem(KEY);
+    if (!raw) return { levels: {}, total: null };
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return { levels: {}, total: null };
+    return { levels: parsed.levels || {}, total: parsed.total || null };
   } catch {
-    /* fall through to memory */
-  }
-  return memoryFallback ?? { levels: {}, bestTotal: null };
-}
-
-function writeAll(data) {
-  memoryFallback = data;
-  try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-  } catch {
-    /* memory copy already kept */
+    return { levels: {}, total: null };
   }
 }
 
-/** Best record for one level: { seconds, steps, shards, rating } or null. */
+function save(data) {
+  try {
+    window.localStorage.setItem(KEY, JSON.stringify(data));
+  } catch {
+    /* records are a nicety, not a requirement */
+  }
+}
+
 export function bestForLevel(levelIndex) {
-  return readAll().levels[levelIndex] ?? null;
+  return load().levels[levelIndex] || null;
 }
 
-/** Best full-run total: { seconds, rating } or null. */
 export function bestTotal() {
-  return readAll().bestTotal ?? null;
+  return load().total;
 }
 
 /**
- * Record a finished level. A record improves when the rating is higher, or
- * the rating ties and the time is lower. Returns true when a new best set.
+ * Record a level clear. A record replaces the old one when it is faster, or
+ * equally fast with a better grade. Returns { record, isNewBest }.
  */
 export function recordLevel(levelIndex, result) {
-  const data = readAll();
-  const prev = data.levels[levelIndex];
+  const data = load();
+  const old = data.levels[levelIndex];
   const better =
-    !prev ||
-    RATING_RANK[result.rating] > RATING_RANK[prev.rating] ||
-    (result.rating === prev.rating && result.seconds < prev.seconds);
+    !old ||
+    result.time < old.time - 0.001 ||
+    (Math.abs(result.time - old.time) <= 0.001 && GRADE_RANK[result.grade] > GRADE_RANK[old.grade]);
   if (better) {
-    data.levels[levelIndex] = result;
-    writeAll(data);
+    data.levels[levelIndex] = { ...result };
+    save(data);
   }
-  return better;
+  return { record: data.levels[levelIndex], isNewBest: better };
 }
 
-/** Record a finished three-level run; returns true on a new best total. */
-export function recordTotal(total) {
-  const data = readAll();
-  const prev = data.bestTotal;
-  const better =
-    !prev ||
-    RATING_RANK[total.rating] > RATING_RANK[prev.rating] ||
-    (total.rating === prev.rating && total.seconds < prev.seconds);
+export function recordTotal(result) {
+  const data = load();
+  const old = data.total;
+  const better = !old || result.time < old.time - 0.001;
   if (better) {
-    data.bestTotal = total;
-    writeAll(data);
+    data.total = { ...result };
+    save(data);
   }
-  return better;
+  return { record: data.total, isNewBest: better };
 }
 
-/** Format seconds as m:ss.t for HUD and records. */
 export function formatTime(seconds) {
+  if (!Number.isFinite(seconds)) return '--:--.-';
   const m = Math.floor(seconds / 60);
   const s = seconds - m * 60;
   return `${m}:${s.toFixed(1).padStart(4, '0')}`;

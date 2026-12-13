@@ -1,8 +1,5 @@
-// serve.ts — a tiny static server for local play-testing (Node 22, stdlib).
-// Serves game/ on http://localhost:8080 (override with --port N). Refuses
-// paths outside game/. Development convenience only; the submitted game is
-// plain static files and needs no server.
-
+// Tiny static server for local preview: `node serve.ts [--port N]` serves
+// game/ on http://localhost:8080 (Node standard library only).
 import { createReadStream, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { extname, join, normalize, resolve, sep } from 'node:path';
@@ -27,33 +24,36 @@ const MIME: Record<string, string> = {
   '.ico': 'image/x-icon',
 };
 
-const server = createServer((req, res) => {
-  const urlPath = decodeURIComponent((req.url ?? '/').split('?')[0]);
-  const rel = normalize(urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, ''));
-  const file = join(root, rel);
-  if (file !== root && !file.startsWith(root + sep)) {
-    res.writeHead(403).end('forbidden');
-    return;
-  }
-  let stat;
+createServer((request, response) => {
+  const url = new URL(request.url ?? '/', 'http://localhost');
+  let pathname: string;
   try {
-    stat = statSync(file);
+    pathname = decodeURIComponent(url.pathname);
   } catch {
-    res.writeHead(404).end('not found');
+    response.writeHead(400).end('bad request');
     return;
   }
-  if (!stat.isFile()) {
-    res.writeHead(404).end('not found');
+  if (pathname.endsWith('/')) pathname += 'index.html';
+  const file = resolve(join(root, normalize(pathname)));
+  if (file !== root && !file.startsWith(root + sep)) {
+    response.writeHead(403).end('forbidden');
     return;
   }
-  res.writeHead(200, {
+  let size: number;
+  try {
+    const stats = statSync(file);
+    if (!stats.isFile()) throw new Error('not a file');
+    size = stats.size;
+  } catch {
+    response.writeHead(404).end('not found');
+    return;
+  }
+  response.writeHead(200, {
     'content-type': MIME[extname(file).toLowerCase()] ?? 'application/octet-stream',
-    'content-length': stat.size,
+    'content-length': size,
     'cache-control': 'no-store',
   });
-  createReadStream(file).pipe(res);
-});
-
-server.listen(port, () => {
-  console.log(`Lantern Rift Maze at http://localhost:${port}`);
+  createReadStream(file).pipe(response);
+}).listen(port, '127.0.0.1', () => {
+  console.log(`game/ is on http://localhost:${port}`);
 });

@@ -1,68 +1,71 @@
-// input.js — keyboard and mouse for Lantern Rift Maze.
-// Held arrow/WASD keys give a movement direction; a click on the canvas is
-// converted to a world cell by the game (click-to-walk). R restarts the
-// level, M mutes, Enter/Space confirms on menus.
+// input.js — keyboard and mouse handling for Lantern Rift Maze.
+//
+// Keyboard: arrows/WASD move (held keys keep walking, the most recent press
+// wins), R restarts the level, M mutes, Enter confirms (start / next level).
+// Mouse: clicking an explored, reachable cell auto-walks there along a BFS
+// path; buttons on the title/clear screens are hit-tested by the renderer
+// layout. Input only reports intent — main.js owns the game state.
 
-const KEY_DIRS = {
-  ArrowUp: { x: 0, y: -1 },
-  KeyW: { x: 0, y: -1 },
-  ArrowDown: { x: 0, y: 1 },
-  KeyS: { x: 0, y: 1 },
-  ArrowLeft: { x: -1, y: 0 },
-  KeyA: { x: -1, y: 0 },
-  ArrowRight: { x: 1, y: 0 },
-  KeyD: { x: 1, y: 0 },
+import { DIRS } from './maze.js';
+
+const KEY_TO_DIR = {
+  ArrowUp: 0, KeyW: 0,
+  ArrowRight: 1, KeyD: 1,
+  ArrowDown: 2, KeyS: 2,
+  ArrowLeft: 3, KeyA: 3,
 };
 
-export class Input {
-  /**
-   * hooks: { onClickCell(px, py), onRestart(), onMute(), onConfirm(), onAnyKey() }
-   * onClickCell receives canvas pixel coordinates; the game maps them to a
-   * maze cell through its camera.
-   */
-  constructor(canvas, hooks) {
-    this.canvas = canvas;
-    this.hooks = hooks;
-    this.held = new Set();
-    this.lastDir = null;
+/**
+ * Wire DOM events to callbacks:
+ *   onDirection(dirIndex)  a movement key was pressed
+ *   onRestart()            R
+ *   onMute()               M
+ *   onConfirm()            Enter
+ *   onClick(x, y)          canvas click in canvas pixel coordinates
+ *   onAnyGesture()         any key/click (used to unlock audio)
+ * Returns a controller with heldDirection() for continuous walking.
+ */
+export function createInput(canvas, callbacks) {
+  const held = new Set();
+  let lastDir = null;
 
-    window.addEventListener('keydown', (e) => {
-      if (KEY_DIRS[e.code] || e.code === 'Space') e.preventDefault();
-      this.hooks.onAnyKey?.();
-      if (KEY_DIRS[e.code]) {
-        this.held.add(e.code);
-        this.lastDir = KEY_DIRS[e.code];
-      } else if (e.code === 'KeyR') {
-        this.hooks.onRestart?.();
-      } else if (e.code === 'KeyM') {
-        this.hooks.onMute?.();
-      } else if (e.code === 'Enter' || e.code === 'Space') {
-        this.hooks.onConfirm?.();
-      }
-    });
-    window.addEventListener('keyup', (e) => {
-      this.held.delete(e.code);
-    });
-    window.addEventListener('blur', () => this.held.clear());
-
-    canvas.addEventListener('pointerdown', (e) => {
-      this.hooks.onAnyKey?.();
-      const rect = canvas.getBoundingClientRect();
-      const px = ((e.clientX - rect.left) / rect.width) * canvas.width;
-      const py = ((e.clientY - rect.top) / rect.height) * canvas.height;
-      this.hooks.onClickCell?.(px, py);
-    });
-  }
-
-  /** Current held direction (most recent key wins), or null. */
-  dir() {
-    if (this.lastDir) {
-      const still = [...this.held].some((code) => KEY_DIRS[code] === this.lastDir);
-      if (still) return this.lastDir;
-    }
-    for (const code of this.held) {
-      if (KEY_DIRS[code]) return KEY_DIRS[code];
-    }
+  function heldDirection() {
+    if (lastDir !== null && held.has(lastDir)) return lastDir;
+    for (const d of held) return d;
     return null;
   }
+
+  window.addEventListener('keydown', (ev) => {
+    callbacks.onAnyGesture();
+    if (ev.code in KEY_TO_DIR) {
+      ev.preventDefault();
+      const d = KEY_TO_DIR[ev.code];
+      held.add(d);
+      lastDir = d;
+      if (!ev.repeat) callbacks.onDirection(d);
+      return;
+    }
+    if (ev.code === 'KeyR') callbacks.onRestart();
+    else if (ev.code === 'KeyM') callbacks.onMute();
+    else if (ev.code === 'Enter' || ev.code === 'Space') {
+      ev.preventDefault();
+      callbacks.onConfirm();
+    }
+  });
+
+  window.addEventListener('keyup', (ev) => {
+    if (ev.code in KEY_TO_DIR) held.delete(KEY_TO_DIR[ev.code]);
+  });
+
+  window.addEventListener('blur', () => held.clear());
+
+  canvas.addEventListener('pointerdown', (ev) => {
+    callbacks.onAnyGesture();
+    const rect = canvas.getBoundingClientRect();
+    const x = ((ev.clientX - rect.left) / rect.width) * canvas.width;
+    const y = ((ev.clientY - rect.top) / rect.height) * canvas.height;
+    callbacks.onClick(x, y);
+  });
+
+  return { heldDirection, dirs: DIRS };
 }
