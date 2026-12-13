@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lantern Rift Maze</title>
+<style>
+  :root {
+    --ink: #dbeafe;
+    --ink-dim: #7d93b8;
+    --gold: #ffd166;
+    --cyan: #5ee7ff;
+    --panel: #0a1626;
+    --panel-edge: #17375c;
+    --bg: #050b16;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body {
+    background:
+      radial-gradient(1100px 600px at 70% -10%, #0d2140 0%, transparent 60%),
+      radial-gradient(800px 500px at 8% 110%, #0a1c33 0%, transparent 55%),
+      var(--bg);
+    color: var(--ink);
+    font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    overflow: hidden;
+    user-select: none;
+  }
+  #app { width: 1280px; height: 800px; margin: 0 auto; padding: 14px 18px; display: flex; flex-direction: column; gap: 10px; }
+  header {
+    display: flex; align-items: center; gap: 18px;
+    background: linear-gradient(180deg, #0c1c33, #081426);
+    border: 1px solid var(--panel-edge); border-radius: 12px; padding: 10px 16px;
+  }
+  header .brand { display: flex; align-items: center; gap: 10px; }
+  header .brand .lamp { font-size: 26px; filter: drop-shadow(0 0 8px rgba(255, 209, 102, .8)); }
+  header h1 { font-size: 21px; letter-spacing: .5px; color: #eaf4ff; }
+  header h1 span { color: var(--gold); }
+  .hud { display: flex; gap: 10px; margin-left: auto; }
+  .stat {
+    background: #0a1a30; border: 1px solid #1b3f68; border-radius: 9px;
+    padding: 6px 12px; min-width: 96px; text-align: center;
+  }
+  .stat .k { font-size: 10px; letter-spacing: 1.5px; color: var(--ink-dim); text-transform: uppercase; }
+  .stat .v { font-size: 19px; font-weight: 700; color: #eaf4ff; font-variant-numeric: tabular-nums; }
+  .stat .v.gold { color: var(--gold); }
+  .stat .v.cyan { color: var(--cyan); }
+  main { display: flex; gap: 12px; flex: 1; min-height: 0; }
+  #stage { position: relative; flex: 1; }
+  canvas#game {
+    width: 100%; height: 100%; display: block;
+    background: #04080f; border: 1px solid var(--panel-edge); border-radius: 12px;
+    box-shadow: 0 0 0 1px rgba(94, 231, 255, .05), 0 18px 50px rgba(0, 0, 0, .5);
+  }
+  aside { width: 300px; display: flex; flex-direction: column; gap: 10px; }
+  .card { background: var(--panel); border: 1px solid var(--panel-edge); border-radius: 12px; padding: 12px 14px; }
+  .card h2 { font-size: 12px; letter-spacing: 2px; color: var(--ink-dim); text-transform: uppercase; margin-bottom: 8px; }
+  canvas#minimap { width: 100%; height: 216px; display: block; background: #04080f; border-radius: 8px; }
+  .legend { display: grid; grid-template-columns: 1fr 1fr; gap: 5px 10px; font-size: 12.5px; color: var(--ink-dim); margin-top: 9px; }
+  .legend b { color: var(--ink); font-weight: 600; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; vertical-align: -1px; }
+  .keys-line { font-size: 13px; color: var(--ink-dim); line-height: 1.65; }
+  .keys-line b { color: var(--ink); background: #122a47; border: 1px solid #224d7d; border-bottom-width: 2px; border-radius: 5px; padding: 0 5px; font-size: 12px; }
+  #toast {
+    position: absolute; left: 50%; top: 16px; transform: translateX(-50%);
+    background: rgba(8, 20, 38, .92); border: 1px solid #2b5d94; color: #eaf4ff;
+    border-radius: 999px; padding: 7px 16px; font-size: 14px; opacity: 0; transition: opacity .25s; pointer-events: none;
+  }
+  #toast.show { opacity: 1; }
+  .overlay {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    background: radial-gradient(700px 420px at 50% 42%, rgba(10, 26, 48, .82), rgba(3, 7, 14, .94));
+    border-radius: 12px; z-index: 5;
+  }
+  .overlay.hidden { display: none; }
+  .sheet { text-align: center; max-width: 560px; padding: 30px 36px; }
+  .sheet .big-lamp { font-size: 54px; filter: drop-shadow(0 0 18px rgba(255, 209, 102, .85)); }
+  .sheet h1 { font-size: 42px; margin: 8px 0 4px; color: #eaf4ff; letter-spacing: 1px; }
+  .sheet h1 span { color: var(--gold); }
+  .sheet .tag { color: var(--ink-dim); font-size: 15px; margin-bottom: 18px; }
+  .sheet .records { display: flex; gap: 10px; justify-content: center; margin: 14px 0 20px; }
+  .sheet .rec { background: #0a1a30; border: 1px solid #1b3f68; border-radius: 10px; padding: 9px 14px; min-width: 128px; }
+  .sheet .rec .k { font-size: 10px; letter-spacing: 1.5px; color: var(--ink-dim); text-transform: uppercase; }
+  .sheet .rec .v { font-size: 17px; font-weight: 700; color: #eaf4ff; margin-top: 2px; }
+  .sheet .how { color: var(--ink-dim); font-size: 13.5px; line-height: 1.7; margin-bottom: 20px; }
+  .sheet .how b { color: var(--ink); }
+  button.cta {
+    background: linear-gradient(180deg, #ffd166, #f4a940); color: #2a1a02; border: 0; cursor: pointer;
+    font-size: 17px; font-weight: 800; letter-spacing: .4px; padding: 12px 34px; border-radius: 999px;
+    box-shadow: 0 6px 22px rgba(244, 169, 64, .35);
+  }
+  button.cta:hover { filter: brightness(1.07); }
+  button.ghost {
+    background: transparent; color: var(--ink); border: 1px solid #2b5d94; cursor: pointer;
+    font-size: 14px; padding: 10px 22px; border-radius: 999px; margin-left: 8px;
+  }
+  .rating { font-size: 76px; font-weight: 900; line-height: 1; margin: 6px 0 2px; }
+  .rating.S { color: #ffd166; text-shadow: 0 0 26px rgba(255, 209, 102, .6); }
+  .rating.A { color: #5ee7ff; text-shadow: 0 0 22px rgba(94, 231, 255, .5); }
+  .rating.B { color: #9be15d; }
+  .rating.C { color: #b8c7dd; }
+  .clear-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 16px 0 20px; }
+  .clear-grid .cell { background: #0a1a30; border: 1px solid #1b3f68; border-radius: 10px; padding: 10px 6px; }
+  .clear-grid .k { font-size: 10px; letter-spacing: 1.5px; color: var(--ink-dim); text-transform: uppercase; }
+  .clear-grid .v { font-size: 20px; font-weight: 700; color: #eaf4ff; margin-top: 2px; }
+  #penalty-flash { position: absolute; inset: 0; border-radius: 12px; pointer-events: none; box-shadow: inset 0 0 0 3px rgba(255, 92, 92, 0); transition: box-shadow .15s; z-index: 4; }
+  #penalty-flash.hit { box-shadow: inset 0 0 90px rgba(255, 92, 92, .45); }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <div class="brand"><span class="lamp">🏮</span><h1>Lantern <span>Rift</span> Maze</h1></div>
+    <div class="hud">
+      <div class="stat"><div class="k">Level</div><div class="v" id="hud-level">–</div></div>
+      <div class="stat"><div class="k">Time</div><div class="v" id="hud-time">0:00.0</div></div>
+      <div class="stat"><div class="k">Steps</div><div class="v" id="hud-steps">0</div></div>
+      <div class="stat"><div class="k">Shards</div><div class="v gold" id="hud-shards">0/0</div></div>
+      <div class="stat"><div class="k">Keys</div><div class="v cyan" id="hud-keys">—</div></div>
+    </div>
+  </header>
+  <main>
+    <div id="stage">
+      <canvas id="game" width="920" height="640"></canvas>
+      <div id="penalty-flash"></div>
+      <div id="toast"></div>
+      <div class="overlay" id="title-screen">
+        <div class="sheet">
+          <div class="big-lamp">🏮</div>
+          <h1>Lantern <span>Rift</span> Maze</h1>
+          <p class="tag">Guide the little night-watchman through the neon rift.<br>Your lantern reveals the maze — your map remembers it.</p>
+          <div class="records" id="title-records"></div>
+          <p class="how"><b>Move</b> with arrow keys / WASD, or <b>click</b> a known tile to walk there.<br>
+          Find <b>keys</b> to open matching doors, gather <b>lantern shards</b>, dodge the <b>shadow patrollers</b> (+5s if one touches you), and reach the glowing <b>portal</b>. <b>R</b> restarts the level, <b>M</b> mutes.</p>
+          <button class="cta" id="btn-start">Light the lantern</button>
+        </div>
+      </div>
+      <div class="overlay hidden" id="clear-screen">
+        <div class="sheet">
+          <div class="big-lamp">✨</div>
+          <h1 id="clear-title">Level clear!</h1>
+          <div class="rating S" id="clear-rating">S</div>
+          <p class="tag" id="clear-sub">The rift lets you pass.</p>
+          <div class="clear-grid">
+            <div class="cell"><div class="k">Time</div><div class="v" id="clear-time">0:00.0</div></div>
+            <div class="cell"><div class="k">Steps</div><div class="v" id="clear-steps">0</div></div>
+            <div class="cell"><div class="k">Shards</div><div class="v" id="clear-shards">0/0</div></div>
+            <div class="cell"><div class="k">Best</div><div class="v" id="clear-best">—</div></div>
+          </div>
+          <button class="cta" id="btn-next">Next level</button>
+          <button class="ghost" id="btn-again">Play again</button>
+        </div>
+      </div>
+    </div>
+    <aside>
+      <div class="card">
+        <h2>Map — fills as you explore</h2>
+        <canvas id="minimap" width="272" height="216"></canvas>
+        <div class="legend">
+          <span><span class="dot" style="background:#ffd166"></span><b>You</b></span>
+          <span><span class="dot" style="background:#5ee7ff"></span><b>Portal</b> (found)</span>
+          <span><span class="dot" style="background:#ffb84d"></span><b>Key</b> (seen)</span>
+          <span><span class="dot" style="background:#ffe9a8"></span><b>Shard</b> (seen)</span>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Expedition</h2>
+        <p class="keys-line" id="side-info">Seed —</p>
+      </div>
+      <div class="card">
+        <h2>Controls</h2>
+        <p class="keys-line"><b>↑↓←→</b> / <b>WASD</b> move · <b>Click</b> walk to tile<br><b>R</b> restart level · <b>M</b> mute · <b>Enter</b> start / next</p>
+      </div>
+    </aside>
+  </main>
+</div>
+<script type="module" src="src/main.js"></script>
+</body>
+</html>
