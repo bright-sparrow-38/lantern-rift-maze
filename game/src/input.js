@@ -1,7 +1,8 @@
 // input.js — keyboard and mouse handling for Lantern Rift Maze.
 //
 // Keyboard: arrows/WASD move (held keys keep walking, the most recent press
-// wins), R restarts the level, M mutes, Enter confirms (start / next level).
+// wins), H spends a lantern echo, R restarts the level, M mutes, Enter
+// confirms (start / next level).
 // Mouse: clicking an explored, reachable cell auto-walks there along a BFS
 // path; buttons on the title/clear screens are hit-tested by the renderer
 // layout. Input only reports intent — main.js owns the game state.
@@ -18,6 +19,7 @@ const KEY_TO_DIR = {
 /**
  * Wire DOM events to callbacks:
  *   onDirection(dirIndex)  a movement key was pressed
+ *   onEcho()               H (spend a lantern echo)
  *   onRestart()            R
  *   onMute()               M
  *   onConfirm()            Enter
@@ -45,7 +47,8 @@ export function createInput(canvas, callbacks) {
       if (!ev.repeat) callbacks.onDirection(d);
       return;
     }
-    if (ev.code === 'KeyR') callbacks.onRestart();
+    if (ev.code === 'KeyH') callbacks.onEcho();
+    else if (ev.code === 'KeyR') callbacks.onRestart();
     else if (ev.code === 'KeyM') callbacks.onMute();
     else if (ev.code === 'Enter' || ev.code === 'Space') {
       ev.preventDefault();

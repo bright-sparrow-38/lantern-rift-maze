@@ -115,4 +115,10 @@ export const sfx = {
     tone(659, 0.1, { type: 'triangle', gain: 0.1 });
     tone(880, 0.16, { type: 'triangle', gain: 0.1, delay: 0.07 });
   },
+  echo() {
+    // a lantern ping that bounces back twice, quieter each time
+    tone(1568, 0.3, { gain: 0.09 });
+    tone(1568, 0.26, { gain: 0.05, delay: 0.17 });
+    tone(2093, 0.34, { gain: 0.045, delay: 0.34 });
+  },
 };

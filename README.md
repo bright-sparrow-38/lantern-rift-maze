@@ -18,7 +18,12 @@ shadow patrols, and reach the rift portal before the clock embarrasses you.
 
 - **Move:** Arrow keys / WASD (hold to keep walking), or **click** any mapped
   cell to auto-walk there along the shortest route.
+- **H** spend a **lantern echo** (3 per level): the nearest still-hidden
+  shard pulses on your expedition map for 1.5 seconds, with a bearing line
+  from your position — a lifeline when the last shard is hiding in the fog.
 - **R** restart the level · **M** mute · **Enter** start / next level.
+- Each level opens with a brief intro card naming the maze and your first
+  objective; it fades as soon as you move.
 - Your run is timed from your first step and every step is counted.
 - Shadow patrols walk fixed routes; being caught costs **+5 seconds** and a
   knockback — never death.
@@ -75,6 +80,6 @@ mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 - `game/src/input.js` — keyboard + mouse intent
 - `game/src/audio.js` — WebAudio-synthesized sound effects
 - `game/src/storage.js` — best-record persistence
-- `game/src/main.js` — state machine, movement, patrols, screenshot driver
+- `game/src/main.js` — state machine, movement, patrols, lantern echoes, level intro cards, screenshot driver
 
 MIT licensed. Built for the make.fun "best maze game" bounty.

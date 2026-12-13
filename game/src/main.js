@@ -46,6 +46,9 @@ const game = {
   clearInfo: null,
   muted: false,
   totals: null,
+  echoesLeft: 3,
+  echoPulse: null,
+  intro: null,
 };
 
 let autoPath = null; // remaining cells for click-to-walk
@@ -98,6 +101,9 @@ function startLevel(levelIndex, seed) {
   game.timerStarted = false;
   game.particles = [];
   game.clearInfo = null;
+  game.echoesLeft = 3;
+  game.echoPulse = null;
+  game.intro = { age: 0 };
   autoPath = null;
   updateExplored();
   setStatus(`Level ${levelIndex + 1}: ${game.level.spec.name}. Find the key, open the door, reach the portal.`);
@@ -176,6 +182,43 @@ function tryStep(dx, dy, forced = false) {
   p.tcx = nx;
   p.tcy = ny;
   if (!game.timerStarted && !forced) game.timerStarted = true;
+  if (!forced) game.intro = null; // the intro card yields to the first step
+  return true;
+}
+
+/**
+ * Spend a lantern echo: ping the nearest still-hidden shard (by corridor
+ * distance) so it pulses on the expedition map for 1.5 seconds. Three echoes
+ * per level; an echo with nothing hidden to find is not spent.
+ */
+function useEcho() {
+  if (game.state !== 'playing') return false;
+  if (game.echoesLeft <= 0) {
+    sfx.bump();
+    setStatus('No echoes left this level.');
+    return false;
+  }
+  const hidden = game.level.shards.filter((s) => !s.taken && !game.explored.has(keyOf(s.x, s.y)));
+  if (hidden.length === 0) {
+    setStatus('The echo fades — no hidden shards remain.');
+    return false;
+  }
+  const reach = bfs(game.level, game.player.cx, game.player.cy, null);
+  let best = null;
+  let bestDist = Infinity;
+  for (const shard of hidden) {
+    const d = reach.dist.get(keyOf(shard.x, shard.y));
+    if (d !== undefined && d < bestDist) {
+      bestDist = d;
+      best = shard;
+    }
+  }
+  if (!best) return false;
+  game.echoesLeft--;
+  game.echoPulse = { x: best.x, y: best.y, ttl: 1.5, max: 1.5 };
+  sfx.echo();
+  spawnParticles(game.player.px, game.player.py, ['#aef4ff', '#ffd166'], 10, 60, 0.5, 3, 40);
+  setStatus('Echo ping — a hidden shard pulses on your map.');
   return true;
 }
 
@@ -458,58 +501,50 @@ function shotDrive() {
     return;
   }
   if (plan.kind === 'play') {
-    const obj = nextObjective();
-    if (obj.kind !== 'exit') {
-      walkToward(obj.x, obj.y);
-      return;
-    }
-    if (exploredRatio() < 0.5) {
-      // head for the exit, detouring to the nearest unexplored reachable
-      // cell when the exit step would end the run too early
-      const path = routeTo(game.level.exit.x, game.level.exit.y);
-      if (path && path.length > 2) {
-        stepToward(path[1]);
-        return;
-      }
-      const reach = bfs(game.level, p.cx, p.cy, passableForPlayer);
-      let bestCell = null;
-      let bestDist = Infinity;
-      for (const [k, d] of reach.dist) {
-        if (game.explored.has(k)) continue;
-        const [xs, ys] = k.split(',');
-        const cx = Number(xs);
-        const cy = Number(ys);
-        if (cx === game.level.exit.x && cy === game.level.exit.y) continue;
-        if (d < bestDist) {
-          bestDist = d;
-          bestCell = { x: cx, y: cy };
+    // Mid-expedition scene: walk the key/door route only until the map is
+    // roughly two-thirds filled and the portal has been glimpsed, so the
+    // fog boundary and the half-drawn map stay visible in the shot.
+    const portalSeen = game.explored.has(keyOf(game.level.exit.x, game.level.exit.y));
+    const doorsOpen = game.level.doors.filter((d) => d.open).length;
+    const readyToStage = doorsOpen >= 1 && portalSeen && exploredRatio() >= 0.55;
+    if (!plan.stagedPatrol) {
+      if (readyToStage) {
+        plan.stagedPatrol = stagePatrolForShot();
+      } else {
+        const obj = nextObjective();
+        if (obj.kind !== 'exit') {
+          walkToward(obj.x, obj.y);
+        } else {
+          // head for the exit but never step onto it
+          const path = routeTo(game.level.exit.x, game.level.exit.y);
+          if (path && path.length > 2) stepToward(path[1]);
+          else if (portalSeen) plan.stagedPatrol = stagePatrolForShot();
+          else {
+            // beside the exit yet somehow not seen: nudge to a neighbour
+            const reach = bfs(game.level, p.cx, p.cy, passableForPlayer);
+            let bestCell = null;
+            let bestDist = Infinity;
+            for (const [k, d] of reach.dist) {
+              if (game.explored.has(k)) continue;
+              const [xs, ys] = k.split(',');
+              const cx = Number(xs);
+              const cy = Number(ys);
+              if (cx === game.level.exit.x && cy === game.level.exit.y) continue;
+              if (d < bestDist) {
+                bestDist = d;
+                bestCell = { x: cx, y: cy };
+              }
+            }
+            if (bestCell) walkToward(bestCell.x, bestCell.y);
+            else plan.stagedPatrol = stagePatrolForShot();
+          }
         }
-      }
-      if (bestCell) {
-        walkToward(bestCell.x, bestCell.y);
         return;
       }
     }
-    // pick up a couple of shards so the HUD tells the collecting story
-    if (game.shardsGot < 2) {
-      let bestShard = null;
-      let bestLen = Infinity;
-      for (const shard of game.level.shards) {
-        if (shard.taken) continue;
-        const path = routeTo(shard.x, shard.y);
-        if (path && path.length < bestLen) {
-          bestLen = path.length;
-          bestShard = shard;
-        }
-      }
-      if (bestShard) {
-        walkToward(bestShard.x, bestShard.y);
-        return;
-      }
-    }
-    // frame the keeper with a shadow: stage the nearest patrol on its own
-    // route, then walk toward it until it is inside the lantern light
-    if (!plan.stagedPatrol) plan.stagedPatrol = stagePatrolForShot();
+    // frame the keeper with a shadow: walk toward the staged patrol until
+    // it is inside the lantern light, then spend an echo so the minimap
+    // pulse is caught in the shot too
     const patrol = plan.stagedPatrol;
     if (!patrol) {
       markShotReady();
@@ -517,11 +552,15 @@ function shotDrive() {
     }
     const dCells = Math.hypot(patrol.px - p.px, patrol.py - p.py) / TILE;
     if (dCells <= 3.6) {
+      useEcho();
       markShotReady();
       return;
     }
     const pc = { x: Math.floor(patrol.px / TILE), y: Math.floor(patrol.py / TILE) };
-    if (!walkToward(pc.x, pc.y)) markShotReady();
+    if (!walkToward(pc.x, pc.y)) {
+      useEcho();
+      markShotReady();
+    }
     return;
   }
   if (plan.kind === 'clear') {
@@ -576,6 +615,9 @@ const input = createInput(canvas, {
   onAnyGesture: () => unlockAudio(),
   onDirection: () => {
     autoPath = null;
+  },
+  onEcho: () => {
+    useEcho();
   },
   onRestart: () => {
     if (game.state === 'playing' || game.state === 'clear') {
@@ -641,6 +683,14 @@ function frame(now) {
   lastNow = now;
   if (game.state === 'playing') {
     if (game.timerStarted) game.time += dt;
+    if (game.intro) {
+      game.intro.age += dt;
+      if (game.intro.age > 1.35) game.intro = null;
+    }
+    if (game.echoPulse) {
+      game.echoPulse.ttl -= dt;
+      if (game.echoPulse.ttl <= 0) game.echoPulse = null;
+    }
     updatePlayer(dt);
     updatePatrols(dt);
   }
